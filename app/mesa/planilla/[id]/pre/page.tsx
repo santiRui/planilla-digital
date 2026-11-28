@@ -126,6 +126,7 @@ export default function PrePlanillaPage() {
   const [sendError, setSendError] = useState<string | null>(null)
   const [sendSuccess, setSendSuccess] = useState(false)
   const [storageError, setStorageError] = useState(false)
+  const [serverSavedState, setServerSavedState] = useState<string | null>(null)
   const [preplanillaLoaded, setPreplanillaLoaded] = useState(false)
 
   const [state, setState] = useState<PrePlanillaState>(() => {
@@ -257,6 +258,7 @@ export default function PrePlanillaPage() {
           home: { ...emptyTeamState(), ...(json.homeState ?? {}) },
           away: { ...emptyTeamState(), ...(json.awayState ?? {}) },
         }
+        setServerSavedState(JSON.stringify(nextState))
         try {
           window.localStorage.setItem(`preplanilla:${matchId}`, JSON.stringify(nextState))
         } catch (e) {
@@ -310,6 +312,7 @@ export default function PrePlanillaPage() {
       const result = await response.json().catch(() => null)
       throw new Error(result?.error ?? "No se pudo guardar la preplanilla completa.")
     }
+    setServerSavedState(JSON.stringify(snapshot))
     setState(snapshot)
     return snapshot
   }
@@ -327,13 +330,7 @@ export default function PrePlanillaPage() {
       const { data: sessionData } = await supabase.auth.getSession()
       const token = sessionData.session?.access_token
       if (!token) throw new Error("Sesión expirada. Volvé a iniciar sesión.")
-      const saved = await persistPreplanilla(token, state)
-      try {
-        window.localStorage.setItem(`preplanilla:${matchId}`, JSON.stringify(saved))
-        setStorageError(false)
-      } catch {
-        setStorageError(true)
-      }
+      await persistPreplanilla(token, state)
 
       setSendSuccess(true)
       setTimeout(() => {
@@ -805,6 +802,7 @@ export default function PrePlanillaPage() {
   }
 
   const forcePre = searchParams.get("forcePre") === "1"
+  const savedOnServer = serverSavedState === JSON.stringify(state)
 
   if (((match?.status === "en_juego" && assignmentRole === "arbitro") && !forcePre) || match?.status === "finalizado") {
     return (
@@ -825,8 +823,12 @@ export default function PrePlanillaPage() {
   return (
     <div className="min-h-screen bg-background">
       {storageError && (
-        <div role="alert" className="bg-destructive px-3 py-2 text-center text-xs text-destructive-foreground">
-          No se pudo guardar la preplanilla en este dispositivo. No cierres la página; liberá espacio y volvé a intentarlo.
+        <div role="alert" className={savedOnServer
+          ? "bg-amber-100 px-3 py-2 text-center text-xs text-amber-950"
+          : "bg-destructive px-3 py-2 text-center text-xs text-destructive-foreground"}>
+          {savedOnServer
+            ? "Preplanilla guardada en el servidor. Este dispositivo no tiene copia local: necesitás conexión para recuperarla."
+            : "No se pudo guardar el borrador en este dispositivo. No cierres la página: confirmá ambos equipos y tocá Enviar datos para guardarlo en el servidor."}
         </div>
       )}
       <header className="sticky top-0 z-10 border-b bg-card">
@@ -927,15 +929,7 @@ export default function PrePlanillaPage() {
                     const token = sessionData.session?.access_token
                     if (!token) throw new Error("La sesión expiró. Volvé a iniciar sesión.")
 
-                    const saved = await persistPreplanilla(token, state)
-
-                    // La cancha utiliza esta selección para titulares, dorsales y capitán.
-                    // No avanzar si el dispositivo no puede conservarla localmente.
-                    try {
-                      window.localStorage.setItem(`preplanilla:${matchId}`, JSON.stringify(saved))
-                    } catch {
-                      throw new Error("No hay espacio para guardar la preplanilla en este dispositivo. Liberá almacenamiento e intentá de nuevo.")
-                    }
+                    await persistPreplanilla(token, state)
 
                     // Iniciar el partido (en_juego) desde mesa, sin depender de un árbitro.
                     if (match?.status !== "en_juego") {
@@ -953,7 +947,8 @@ export default function PrePlanillaPage() {
                       }
                     }
 
-                    router.push(`/mesa/planilla/${matchId}`)
+                    // La cancha recupera la selección confirmada del servidor, aunque el navegador no pueda guardar una copia.
+                    router.push(`/mesa/planilla/${matchId}?resume=1`)
                   } catch (error) {
                     setSendError(error instanceof Error ? error.message : "Error de conexión. Intentá de nuevo.")
                   } finally {
