@@ -7,6 +7,10 @@ const updateJerseySchema = z.object({
   playerId: z.string().min(1),
   jerseyNumber: z.number().int().min(0).max(999),
 })
+const jerseyRequestSchema = z.union([
+  updateJerseySchema,
+  z.object({ changes: z.array(updateJerseySchema).min(1).max(30) }),
+])
 
 async function assertMesaJerseyRole(accessToken: string, matchId: string) {
   const adminClient = createSupabaseAdminClient()
@@ -59,13 +63,16 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     }
 
     const body = await req.json().catch(() => null)
-    const parsed = updateJerseySchema.safeParse(body)
+    const parsed = jerseyRequestSchema.safeParse(body)
 
     if (!parsed.success) {
       return NextResponse.json({ error: "Datos inválidos", details: parsed.error.flatten() }, { status: 400 })
     }
 
-    const { playerId, jerseyNumber } = parsed.data
+    const changes = "changes" in parsed.data ? parsed.data.changes : [parsed.data]
+    if (new Set(changes.map((change) => change.playerId)).size !== changes.length) {
+      return NextResponse.json({ error: "Un jugador aparece mas de una vez" }, { status: 400 })
+    }
 
     const { data: matchRow, error: matchError } = await auth.adminClient
       .from("matches")
@@ -77,6 +84,26 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
       return NextResponse.json({ error: matchError?.message ?? "Partido no encontrado" }, { status: 400 })
     }
 
+    if ("changes" in parsed.data && changes.length > 1) {
+      const { error } = await auth.adminClient.rpc("update_match_jerseys", {
+        p_match_id: matchId,
+        p_changes: changes.map(({ playerId, jerseyNumber }) => ({
+          player_id: playerId, jersey_number: jerseyNumber,
+        })),
+      })
+      if (error) {
+        if (error.code === "23505") {
+          return NextResponse.json({ error: "Ese dorsal ya pertenece a otro jugador del equipo" }, { status: 409 })
+        }
+        if (error.code === "42883" || error.code === "PGRST202") {
+          return NextResponse.json({ error: "Falta aplicar la migracion preplanilla_bulk_jerseys_migration.sql en Supabase." }, { status: 503 })
+        }
+        return NextResponse.json({ error: error.message }, { status: 400 })
+      }
+      return NextResponse.json({ ok: true, jerseys: changes })
+    }
+
+    const { playerId, jerseyNumber } = changes[0]
     const { data: playerRow, error: playerError } = await auth.adminClient
       .from("players")
       .select("id, team_id")

@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react"
 import { Breadcrumbs } from "@/components/breadcrumbs"
+import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -118,6 +119,11 @@ export default function GoleadoresPage() {
               </SelectContent>
             </Select>
           </div>
+          {selectedTournamentId && (
+            <Button variant="outline" disabled={loadingLeaders} onClick={() => loadLeaders(selectedTournamentId)}>
+              Actualizar tabla
+            </Button>
+          )}
 
           {selectedTournament && (
             <div className="text-sm text-muted-foreground">

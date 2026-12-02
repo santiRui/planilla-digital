@@ -190,6 +190,8 @@ export default function PlanillaPage() {
   const [dbAwayPlayers, setDbAwayPlayers] = useState<Player[]>([])
   const [signedUnderProtest, setSignedUnderProtest] = useState(false)
   const [observations, setObservations] = useState("")
+  const [endError, setEndError] = useState<string | null>(null)
+  const [ending, setEnding] = useState(false)
   const [captainHomeId, setCaptainHomeId] = useState<string | null>(null)
   const [captainAwayId, setCaptainAwayId] = useState<string | null>(null)
 
@@ -2261,7 +2263,7 @@ export default function PlanillaPage() {
       const token = sessionData.session?.access_token
       if (!token) {
         setSyncStatus("error")
-        return
+        throw new Error("La sesión expiró. Volvé a iniciar sesión para finalizar el partido.")
       }
 
       const res = await fetch(`/api/mesa/matches/${matchId}`, {
@@ -2275,6 +2277,8 @@ export default function PlanillaPage() {
 
       if (!res.ok) {
         setSyncStatus("error")
+        const result = await res.json().catch(() => null)
+        throw new Error(result?.error ?? "No se pudo guardar el resultado del partido.")
       }
     },
     [matchId, supabase],
@@ -2314,35 +2318,32 @@ export default function PlanillaPage() {
 
   // End match
   const endMatch = async () => {
-    const trimmedObservations = observations.trim()
-
-    let statusReason: string | undefined
-    if (signedUnderProtest && trimmedObservations) {
-      statusReason = `protesta: ${trimmedObservations}`
-    } else if (signedUnderProtest) {
-      statusReason = "protesta: sin_detalle"
-    } else if (trimmedObservations) {
-      statusReason = trimmedObservations
-    }
-
-    if (storeMatch) {
-      try {
-        updateMatch(matchId, { status: "finalizado", homeScore, awayScore })
-      } catch (error) {
-        console.warn("[planilla] No se pudo actualizar el partido de prueba en el store", error)
-      }
-    }
-    setSyncStatus("syncing")
-
-    // 1) Persistir resultado del partido en la API existente, incluyendo protesta/observaciones
-    await persistMatch({ status: "finalizado", homeScore, awayScore, statusReason })
-
-    // 2) Calcular estadísticas por jugador y enviarlas al backend
+    if (ending) return
+    setEnding(true)
+    setEndError(null)
     try {
-      const { data: sessionData } = await supabase.auth.getSession()
-      const token = sessionData.session?.access_token
-      if (token) {
+      if (pendingEventIds.length > 0) {
+        throw new Error("Hay jugadas pendientes de subir. Esperá a que se sincronicen antes de finalizar.")
+      }
+      const trimmedObservations = observations.trim()
+      let statusReason: string | undefined
+      if (signedUnderProtest && trimmedObservations) {
+        statusReason = `protesta: ${trimmedObservations}`
+      } else if (signedUnderProtest) {
+        statusReason = "protesta: sin_detalle"
+      } else if (trimmedObservations) {
+        statusReason = trimmedObservations
+      }
+
+      setSyncStatus("syncing")
+      if (storeMatch) {
+        updateMatch(matchId, { status: "finalizado", homeScore, awayScore })
+      } else {
+        const { data: sessionData } = await supabase.auth.getSession()
+        const token = sessionData.session?.access_token
+        if (!token) throw new Error("La sesión expiró. Volvé a iniciar sesión para guardar las estadísticas.")
         const allPlayers = [...homePlayers, ...awayPlayers]
+        if (!allPlayers.length) throw new Error("No se cargaron los jugadores. No se pueden guardar las estadísticas.")
         const statsPayload = allPlayers.map((player) => {
           const {
             minutes,
@@ -2387,7 +2388,7 @@ export default function PlanillaPage() {
           }
         })
 
-        await fetch(`/api/mesa/matches/${matchId}/stats`, {
+        const response = await fetch(`/api/mesa/matches/${matchId}/stats`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -2395,14 +2396,23 @@ export default function PlanillaPage() {
           },
           body: JSON.stringify({ stats: statsPayload }),
         })
-      }
-    } catch (error) {
-      console.error("[stats] Failed to persist match_player_stats", error)
-      // No bloqueamos el flujo de cierre del partido
-    }
+        if (!response.ok) {
+          const result = await response.json().catch(() => null)
+          throw new Error(result?.error ?? "No se pudieron guardar las estadísticas de los jugadores.")
+        }
 
-    setSyncStatus("synced")
-    router.push("/mesa")
+        // El resultado se cierra solo después de confirmar las estadísticas por jugador.
+        await persistMatch({ status: "finalizado", homeScore, awayScore, statusReason })
+      }
+
+      setSyncStatus("synced")
+      router.push("/mesa")
+    } catch (error) {
+      setSyncStatus("error")
+      setEndError(error instanceof Error ? error.message : "No se pudo finalizar el partido. Intentá de nuevo.")
+    } finally {
+      setEnding(false)
+    }
   }
 
   // Sync simulation
@@ -4721,8 +4731,12 @@ export default function PlanillaPage() {
             </div>
           </div>
           <AlertDialogFooter>
-            <AlertDialogCancel>Continuar Partido</AlertDialogCancel>
-            <AlertDialogAction onClick={endMatch}>Confirmar y Finalizar</AlertDialogAction>
+            {endError && <p role="alert" className="text-sm text-destructive">{endError}</p>}
+            <AlertDialogCancel disabled={ending}>Continuar Partido</AlertDialogCancel>
+            <AlertDialogAction disabled={ending} onClick={(event) => {
+              event.preventDefault()
+              void endMatch()
+            }}>{ending ? "Guardando..." : "Confirmar y Finalizar"}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

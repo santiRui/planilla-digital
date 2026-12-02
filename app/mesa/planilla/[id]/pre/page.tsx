@@ -17,6 +17,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
 import type { Player } from "@/lib/types"
 import { snapshotTeamNumbers } from "@/lib/preplanilla-state"
+import { jerseyConflicts } from "@/lib/preplanilla-jerseys"
 import { ArrowLeft, CheckCircle2, Circle, Play } from "lucide-react"
 
 type Side = "home" | "away"
@@ -275,7 +276,19 @@ export default function PrePlanillaPage() {
     run()
   }, [supabase, matchId])
 
-  const persistPreplanilla = async (token: string, selection: PrePlanillaState) => {
+  const firstConflictSide = (selection: PrePlanillaState): Side | null => {
+    for (const side of ["home", "away"] as const) {
+      const roster = side === "home" ? homePlayers : awayPlayers
+      if (jerseyConflicts(roster, selection[side].selectedPlayerIds, selection[side].jerseyByPlayerId).length) return side
+    }
+    return null
+  }
+
+  const persistPreplanilla = async (
+    token: string,
+    selection: PrePlanillaState,
+    alreadySaved: Readonly<Record<string, number>> = {},
+  ) => {
     const snapshot: PrePlanillaState = {
       home: snapshotTeamNumbers(selection.home, homePlayers),
       away: snapshotTeamNumbers(selection.away, awayPlayers),
@@ -283,23 +296,32 @@ export default function PrePlanillaPage() {
 
     for (const side of ["home", "away"] as const) {
       const roster = side === "home" ? homePlayers : awayPlayers
+      const changes: { playerId: string; jerseyNumber: number }[] = []
       for (const [playerId, jerseyNumber] of Object.entries(snapshot[side].jerseyByPlayerId)) {
         const player = roster.find((candidate) => candidate.id === playerId)
         if (!player) throw new Error("Hay un dorsal asignado a un jugador que no pertenece al equipo.")
-        if (player.jerseyNumber === jerseyNumber) continue
+        if (player.jerseyNumber !== jerseyNumber && alreadySaved[playerId] !== jerseyNumber) {
+          changes.push({ playerId, jerseyNumber })
+        }
+      }
+      if (changes.length) {
         const jerseyResponse = await fetchWithTimeout(`/api/mesa/matches/${matchId}/jerseys`, {
           method: "POST",
           headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-          body: JSON.stringify({ playerId, jerseyNumber }),
+          body: JSON.stringify({ changes }),
         })
         if (!jerseyResponse.ok) {
           const result = await jerseyResponse.json().catch(() => null)
-          throw new Error(result?.error ?? `No se pudo guardar el dorsal de ${player.lastName}.`)
+          throw new Error(result?.error ?? "No se pudieron guardar los dorsales.")
         }
+        const byId = new Map(changes.map((change) => [change.playerId, change.jerseyNumber]))
+        const updatePlayers = (previous: Player[]) =>
+          previous.map((candidate) => byId.has(candidate.id)
+            ? { ...candidate, jerseyNumber: byId.get(candidate.id)! } : candidate)
         if (side === "home") setHomePlayers((previous) =>
-          previous.map((candidate) => candidate.id === playerId ? { ...candidate, jerseyNumber } : candidate))
+          updatePlayers(previous))
         else setAwayPlayers((previous) =>
-          previous.map((candidate) => candidate.id === playerId ? { ...candidate, jerseyNumber } : candidate))
+          updatePlayers(previous))
       }
     }
 
@@ -317,12 +339,20 @@ export default function PrePlanillaPage() {
     return snapshot
   }
 
-  const sendData = async () => {
+  const sendData = async (
+    selection: PrePlanillaState = state,
+    alreadySaved: Readonly<Record<string, number>> = {},
+  ) => {
     if (sendSubmitting) return
     setSendError(null)
     setSendSuccess(false)
-    if (!state.home.confirmed || !state.away.confirmed) {
+    if (!selection.home.confirmed || !selection.away.confirmed) {
       setSendError("Confirmá los cinco iniciales de ambos equipos antes de enviar los datos.")
+      return
+    }
+    const conflictSide = firstConflictSide(selection)
+    if (conflictSide) {
+      openConflictDialog(conflictSide, "send")
       return
     }
     setSendSubmitting(true)
@@ -330,7 +360,7 @@ export default function PrePlanillaPage() {
       const { data: sessionData } = await supabase.auth.getSession()
       const token = sessionData.session?.access_token
       if (!token) throw new Error("Sesión expirada. Volvé a iniciar sesión.")
-      await persistPreplanilla(token, state)
+      await persistPreplanilla(token, selection, alreadySaved)
 
       setSendSuccess(true)
       setTimeout(() => {
@@ -338,6 +368,43 @@ export default function PrePlanillaPage() {
       }, 2500)
     } catch (error) {
       setSendError(error instanceof Error ? error.message : "No se pudieron enviar los datos.")
+    } finally {
+      setSendSubmitting(false)
+    }
+  }
+
+  const startGame = async (
+    selection: PrePlanillaState = state,
+    alreadySaved: Readonly<Record<string, number>> = {},
+  ) => {
+    if (sendSubmitting) return
+    const conflictSide = firstConflictSide(selection)
+    if (conflictSide) {
+      openConflictDialog(conflictSide, "play")
+      return
+    }
+    setSendSubmitting(true)
+    setSendError(null)
+    try {
+      const { data: sessionData } = await supabase.auth.getSession()
+      const token = sessionData.session?.access_token
+      if (!token) throw new Error("La sesión expiró. Volvé a iniciar sesión.")
+
+      await persistPreplanilla(token, selection, alreadySaved)
+      if (match?.status !== "en_juego") {
+        const startResponse = await fetchWithTimeout(`/api/mesa/matches/${matchId}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+          body: JSON.stringify({ status: "en_juego" }),
+        })
+        if (!startResponse.ok) {
+          const result = await startResponse.json().catch(() => null)
+          throw new Error(result?.error ?? "No se pudo iniciar el partido.")
+        }
+      }
+      router.push(`/mesa/planilla/${matchId}?resume=1`)
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : "Error de conexión. Intentá de nuevo.")
     } finally {
       setSendSubmitting(false)
     }
@@ -586,6 +653,91 @@ export default function PrePlanillaPage() {
   const [jerseyDialogValue, setJerseyDialogValue] = useState("")
   const [jerseyDialogError, setJerseyDialogError] = useState<string | null>(null)
   const [jerseySaving, setJerseySaving] = useState(false)
+  type ConflictAction = "edit" | "roster" | "send" | "play"
+  const [conflictDialog, setConflictDialog] = useState<{
+    side: Side
+    action: ConflictAction
+    edits: Record<string, string>
+    error: string | null
+    saving: boolean
+  } | null>(null)
+
+  const openConflictDialog = (side: Side, action: ConflictAction, edits: Record<string, string> = {}) => {
+    setConflictDialog({ side, action, edits, error: null, saving: false })
+  }
+
+  const conflictRoster = conflictDialog ? playersForSide(conflictDialog.side) : []
+  const conflictState = conflictDialog ? state[conflictDialog.side] : null
+  const proposedNumbers = { ...(conflictState?.jerseyByPlayerId ?? {}) }
+  for (const [id, value] of Object.entries(conflictDialog?.edits ?? {})) {
+    const number = Number(value.trim())
+    if (value.trim() && Number.isInteger(number) && number >= 0 && number <= 999) proposedNumbers[id] = number
+  }
+  const currentConflicts = conflictState
+    ? jerseyConflicts(conflictRoster, conflictState.selectedPlayerIds, proposedNumbers) : []
+  const editableIds = [...new Set([
+    ...currentConflicts.flatMap((group) => group.playerIds),
+    ...Object.keys(conflictDialog?.edits ?? {}),
+  ])]
+
+  const saveConflictJerseys = async () => {
+    if (!conflictDialog || conflictDialog.saving || !conflictState) return
+    const { side, action, edits } = conflictDialog
+    for (const value of Object.values(edits)) {
+      const number = Number(value.trim())
+      if (!value.trim() || !Number.isInteger(number) || number < 0 || number > 999) {
+        setConflictDialog((prev) => prev && { ...prev, error: "Ingresá dorsales enteros entre 0 y 999." })
+        return
+      }
+    }
+    if (currentConflicts.length) {
+      setConflictDialog((prev) => prev && {
+        ...prev,
+        error: `El dorsal ${currentConflicts.map((group) => group.number).join(", ")} sigue repetido. Corregí los jugadores indicados.`,
+      })
+      return
+    }
+    const changes = conflictRoster.filter((player) =>
+      proposedNumbers[player.id] !== undefined && proposedNumbers[player.id] !== player.jerseyNumber)
+      .map((player) => ({ playerId: player.id, jerseyNumber: proposedNumbers[player.id] }))
+    setConflictDialog((prev) => prev && { ...prev, error: null, saving: true })
+    try {
+      if (changes.length) {
+        const { data: sessionData } = await supabase.auth.getSession()
+        const token = sessionData.session?.access_token
+        if (!token) throw new Error("La sesión expiró. Volvé a iniciar sesión.")
+        const response = await fetchWithTimeout(`/api/mesa/matches/${matchId}/jerseys`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+          body: JSON.stringify({ changes }),
+        })
+        if (!response.ok) {
+          const result = await response.json().catch(() => null)
+          throw new Error(result?.error ?? "No se pudieron guardar los dorsales.")
+        }
+      }
+      const updatedSide = {
+        ...conflictState,
+        jerseyByPlayerId: proposedNumbers,
+      }
+      const nextState = { ...state, [side]: updatedSide }
+      setState(nextState)
+      const numbersById = new Map(changes.map(({ playerId, jerseyNumber }) => [playerId, jerseyNumber]))
+      const updateRoster = (previous: Player[]) => previous.map((player) =>
+        numbersById.has(player.id) ? { ...player, jerseyNumber: numbersById.get(player.id)! } : player)
+      if (side === "home") setHomePlayers(updateRoster)
+      else setAwayPlayers(updateRoster)
+      setConflictDialog(null)
+      if (action === "roster") setStep("starters")
+      const saved = Object.fromEntries(changes.map(({ playerId, jerseyNumber }) => [playerId, jerseyNumber]))
+      if (action === "send") void sendData(nextState, saved)
+      if (action === "play") void startGame(nextState, saved)
+    } catch (error) {
+      setConflictDialog((prev) => prev && {
+        ...prev, saving: false, error: error instanceof Error ? error.message : "No se pudieron guardar los dorsales.",
+      })
+    }
+  }
 
   const openJerseyDialog = (player: Player) => {
     setJerseyDialogPlayer(player)
@@ -604,13 +756,10 @@ export default function PrePlanillaPage() {
       return
     }
 
-    const selectedIds = new Set(activeState.selectedPlayerIds)
-    const duplicates = activePlayers
-      .filter((p: Player) => selectedIds.has(p.id) && p.id !== jerseyDialogPlayer.id)
-      .some((p: Player) => getJersey(p, activeState) === next)
-
-    if (duplicates) {
-      setJerseyDialogError("Ya hay un jugador seleccionado con ese dorsal")
+    const candidateNumbers = { ...activeState.jerseyByPlayerId, [jerseyDialogPlayer.id]: next }
+    if (jerseyConflicts(activePlayers, activeState.selectedPlayerIds, candidateNumbers).length) {
+      openConflictDialog(activeSide, "edit", { [jerseyDialogPlayer.id]: raw })
+      setJerseyDialogOpen(false)
       return
     }
 
@@ -681,14 +830,6 @@ export default function PrePlanillaPage() {
 
       const player = activePlayers.find((p: Player) => p.id === playerId)
       if (!player) return prev
-      const jersey = getJersey(player, cur)
-
-      const duplicates = cur.selectedPlayerIds
-        .map((id: string) => activePlayers.find((p: Player) => p.id === id))
-        .filter(Boolean)
-        .some((p: Player | undefined) => p && getJersey(p, cur) === jersey)
-
-      if (duplicates) return prev
 
       return {
         ...prev,
@@ -698,19 +839,6 @@ export default function PrePlanillaPage() {
         },
       }
     })
-  }
-
-  const canSelectPlayer = (player: Player) => {
-    const selected = activeState.selectedPlayerIds.includes(player.id)
-    if (selected) return true
-
-    const jersey = getJersey(player, activeState)
-    const selectedIds = new Set(activeState.selectedPlayerIds)
-    const duplicate = activePlayers
-      .filter((p: Player) => selectedIds.has(p.id))
-      .some((p: Player) => getJersey(p, activeState) === jersey)
-
-    return !duplicate
   }
 
   const toggleStarter = (playerId: string) => {
@@ -739,14 +867,7 @@ export default function PrePlanillaPage() {
 
   const canContinueRoster = () => {
     if (!activeTeam) return false
-    if (activeState.selectedPlayerIds.length < 5) return false
-
-    const selectedIds = new Set(activeState.selectedPlayerIds)
-    const jerseys = activePlayers
-      .filter((p: Player) => selectedIds.has(p.id))
-      .map((p: Player) => getJersey(p, activeState))
-
-    return new Set(jerseys).size === jerseys.length
+    return activeState.selectedPlayerIds.length >= 5
   }
 
   const toggleSelectAllPlayers = () => {
@@ -906,7 +1027,7 @@ export default function PrePlanillaPage() {
             <Button variant="outline" onClick={() => setNoShowDialogOpen(true)}>
               Finalizar por no presentación
             </Button>
-            <Button variant="outline" onClick={sendData} disabled={sendSubmitting || !bothConfirmed || !preplanillaLoaded}>
+            <Button variant="outline" onClick={() => void sendData()} disabled={sendSubmitting || !bothConfirmed || !preplanillaLoaded}>
               Enviar datos
             </Button>
           </div>
@@ -920,41 +1041,7 @@ export default function PrePlanillaPage() {
                 size="lg"
                 className="h-16 w-16 rounded-full"
                 disabled={sendSubmitting || !preplanillaLoaded}
-                onClick={async () => {
-                  if (sendSubmitting) return
-                  setSendSubmitting(true)
-                  setSendError(null)
-                  try {
-                    const { data: sessionData } = await supabase.auth.getSession()
-                    const token = sessionData.session?.access_token
-                    if (!token) throw new Error("La sesión expiró. Volvé a iniciar sesión.")
-
-                    await persistPreplanilla(token, state)
-
-                    // Iniciar el partido (en_juego) desde mesa, sin depender de un árbitro.
-                    if (match?.status !== "en_juego") {
-                      const startResponse = await fetchWithTimeout(`/api/mesa/matches/${matchId}`, {
-                        method: "PATCH",
-                        headers: {
-                          "content-type": "application/json",
-                          authorization: `Bearer ${token}`,
-                        },
-                        body: JSON.stringify({ status: "en_juego" }),
-                      })
-                      if (!startResponse.ok) {
-                        const result = await startResponse.json().catch(() => null)
-                        throw new Error(result?.error ?? "No se pudo iniciar el partido.")
-                      }
-                    }
-
-                    // La cancha recupera la selección confirmada del servidor, aunque el navegador no pueda guardar una copia.
-                    router.push(`/mesa/planilla/${matchId}?resume=1`)
-                  } catch (error) {
-                    setSendError(error instanceof Error ? error.message : "Error de conexión. Intentá de nuevo.")
-                  } finally {
-                    setSendSubmitting(false)
-                  }
-                }}
+                onClick={() => void startGame()}
               >
                 <Play className="h-6 w-6" />
               </Button>
@@ -962,6 +1049,62 @@ export default function PrePlanillaPage() {
           )}
         </div>
       )}
+
+      <Dialog open={!!conflictDialog} onOpenChange={(open) => {
+        if (!open && !conflictDialog?.saving) setConflictDialog(null)
+      }}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Dorsales repetidos - {teamForSide(conflictDialog?.side ?? "home")?.name}</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            Corregí los números de los jugadores indicados. Los cambios se guardan juntos al confirmar.
+          </p>
+          {currentConflicts.map((group) => (
+            <p key={group.number} className="rounded-md bg-amber-100 px-3 py-2 text-sm text-amber-950">
+              Dorsal {group.number}: {group.playerIds.map((id) => {
+                const player = conflictRoster.find((candidate) => candidate.id === id)
+                return player ? `${player.firstName} ${player.lastName}` : id
+              }).join(", ")}
+            </p>
+          ))}
+          <div className="space-y-3">
+            {editableIds.map((id) => {
+              const player = conflictRoster.find((candidate) => candidate.id === id)
+              if (!player) return null
+              return (
+                <div key={id} className="flex items-center gap-3">
+                  <Label htmlFor={`conflict-${id}`} className="min-w-0 flex-1">
+                    {player.lastName}, {player.firstName}
+                  </Label>
+                  <Input
+                    id={`conflict-${id}`}
+                    className="w-24"
+                    type="number"
+                    min={0}
+                    max={999}
+                    inputMode="numeric"
+                    disabled={conflictDialog?.saving}
+                    value={conflictDialog?.edits[id] ?? String(proposedNumbers[id] ?? player.jerseyNumber)}
+                    onChange={(event) => setConflictDialog((prev) => prev && {
+                      ...prev, edits: { ...prev.edits, [id]: event.target.value }, error: null,
+                    })}
+                  />
+                </div>
+              )
+            })}
+          </div>
+          {conflictDialog?.error && <p role="alert" className="text-sm text-destructive">{conflictDialog.error}</p>}
+          <DialogFooter>
+            <Button variant="outline" disabled={conflictDialog?.saving} onClick={() => setConflictDialog(null)}>
+              Cancelar
+            </Button>
+            <Button disabled={conflictDialog?.saving} onClick={() => void saveConflictJerseys()}>
+              {conflictDialog?.saving ? "Guardando..." : "Guardar dorsales"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={noShowDialogOpen} onOpenChange={setNoShowDialogOpen}>
         <DialogContent className="max-w-md">
@@ -1094,7 +1237,6 @@ export default function PrePlanillaPage() {
                   .map((p: Player) => {
                     const selected = activeState.selectedPlayerIds.includes(p.id)
                     const jersey = getJersey(p, activeState)
-                    const enabled = canSelectPlayer(p)
                     return (
                       <div key={p.id} className="flex items-center justify-between gap-2 rounded-md border p-2">
                         <div className="flex min-w-0 items-center gap-2">
@@ -1122,7 +1264,7 @@ export default function PrePlanillaPage() {
                             </div>
                           </div>
                         </div>
-                        <Checkbox checked={selected} disabled={!enabled} onCheckedChange={() => togglePlayerSelected(p.id)} />
+                        <Checkbox checked={selected} onCheckedChange={() => togglePlayerSelected(p.id)} />
                       </div>
                     )
                   })}
@@ -1134,7 +1276,13 @@ export default function PrePlanillaPage() {
             className="w-full"
             size="lg"
             disabled={!canContinueRoster()}
-            onClick={() => setStep("starters")}
+            onClick={() => {
+              if (jerseyConflicts(activePlayers, activeState.selectedPlayerIds, activeState.jerseyByPlayerId).length) {
+                openConflictDialog(activeSide, "roster")
+              } else {
+                setStep("starters")
+              }
+            }}
           >
             Seleccionar jugadores para el partido
           </Button>
