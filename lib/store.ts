@@ -2,6 +2,7 @@
 
 import { create } from "zustand"
 import { persist } from "zustand/middleware"
+import { matchStandingResult } from "./match-standing-result"
 import type {
   Championship,
   Team,
@@ -187,23 +188,14 @@ export const useAppStore = create<AppState>()(
             pointsFor += teamScore
             pointsAgainst += opponentScore
 
-            const reason = ((match as any).statusReason as string | null | undefined) ?? null
-            const isNoShow = !!reason && reason.startsWith("no_presentacion:")
-            const absent = isNoShow ? (reason.split(":")[1] as "home" | "away" | undefined) : undefined
-
-            const isAbsent = isNoShow && ((absent === "home" && isHome) || (absent === "away" && !isHome))
-
-            if (teamScore > opponentScore) {
-              won++
-              points += 2
-            } else {
-              if (isAbsent) {
-                np += 1
-              } else {
-                lost++
-                points += 1
-              }
-            }
+            const result = matchStandingResult(
+              match.homeScore ?? 0, match.awayScore ?? 0, (match as any).statusReason,
+            )
+            const outcome = isHome ? result.home : result.away
+            won += outcome.won
+            lost += outcome.lost
+            np += outcome.np
+            points += outcome.points
           })
 
           return {

@@ -9,7 +9,7 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
 
     const { data: matches, error: matchesError } = await admin
       .from("matches")
-      .select("id, status, home_team_id, away_team_id")
+      .select("id, status, status_reason, home_team_id, away_team_id")
       .eq("tournament_id", tournamentId)
       .eq("status", "finalizado")
 
@@ -17,7 +17,10 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
       return NextResponse.json({ error: matchesError.message }, { status: 400 })
     }
 
-    const matchIds = (matches ?? []).map((m: any) => String(m.id)).filter(Boolean)
+    const eligibleMatches = (matches ?? []).filter(
+      (m) => !String(m.status_reason ?? "").startsWith("no_presentacion:"),
+    )
+    const matchIds = eligibleMatches.map((m) => String(m.id)).filter(Boolean)
     if (matchIds.length === 0) {
       return NextResponse.json({ scores: {} })
     }
@@ -61,7 +64,7 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
     }
 
     const scores: Record<string, { home: number; away: number }> = {}
-    for (const m of matches as any[]) {
+    for (const m of eligibleMatches) {
       const matchId = String(m.id)
       const homeTeamId = String(m.home_team_id)
       const awayTeamId = String(m.away_team_id)

@@ -433,7 +433,8 @@ export default function FixturePage() {
           matchesWithPlanillaScores = rawMatches.map((m) => {
             const matchId = String(m.id)
             const totalsForMatch = totalsByMatch[matchId]
-            if (m.status !== "finalizado" || !totalsForMatch) return m
+            if (m.status !== "finalizado" || !totalsForMatch ||
+                String(m.status_reason ?? "").startsWith("no_presentacion:")) return m
 
             const homePts = totalsForMatch[String(m.home_team_id)]
             const awayPts = totalsForMatch[String(m.away_team_id)]
@@ -537,7 +538,8 @@ export default function FixturePage() {
           matchesWithPlanillaScores = rawMatches.map((m) => {
             const matchId = String(m.id)
             const totalsForMatch = totalsByMatch[matchId]
-            if (m.status !== "finalizado" || !totalsForMatch) return m
+            if (m.status !== "finalizado" || !totalsForMatch ||
+                String(m.status_reason ?? "").startsWith("no_presentacion:")) return m
 
             const homePts = totalsForMatch[String(m.home_team_id)]
             const awayPts = totalsForMatch[String(m.away_team_id)]

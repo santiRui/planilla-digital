@@ -5,6 +5,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server"
 import { matchPairKey, selectOlympicPlayoffTeams, sortOlympicStandings, splitOlympicZones, unplayedCrossZonePairs, type ZoneMatch } from "@/lib/olympic-zones"
 import { gamesForKnockoutPhase, seededBracket, startingKnockoutPhase } from "@/lib/olympic-playoffs"
 import { normalOpeningSeries } from "@/lib/playoff-series"
+import { addMatchStandingResult, matchStandingResult } from "@/lib/match-standing-result"
 
 const generatePhaseSchema = z.object({
   tournamentId: z.string().min(1),
@@ -120,32 +121,9 @@ function computeStandings(teamIds: string[], matches: MatchLite[]): StandingRow[
     away.pointsFor += m.away_score
     away.pointsAgainst += m.home_score
 
-    const reason = (m.status_reason ?? "").toString()
-    const isNoShow = reason.startsWith("no_presentacion:")
-    const absent = isNoShow ? (reason.split(":")[1] as "home" | "away" | undefined) : undefined
-
-    const homeAbsent = isNoShow && absent === "home"
-    const awayAbsent = isNoShow && absent === "away"
-
-    if (m.home_score > m.away_score) {
-      home.won += 1
-      home.points += 2
-      if (awayAbsent) {
-        away.np += 1
-      } else {
-        away.lost += 1
-        away.points += 1
-      }
-    } else {
-      away.won += 1
-      away.points += 2
-      if (homeAbsent) {
-        home.np += 1
-      } else {
-        home.lost += 1
-        home.points += 1
-      }
-    }
+    const result = matchStandingResult(m.home_score, m.away_score, m.status_reason)
+    addMatchStandingResult(home, result.home)
+    addMatchStandingResult(away, result.away)
   }
 
   const list = Array.from(rows.values())

@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge"
 import { Activity, ArrowLeft, Trophy } from "lucide-react"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
+import { addMatchStandingResult, matchStandingResult } from "@/lib/match-standing-result"
 
 interface PosicionesPageProps {
   params: Promise<{ id: string }>
@@ -88,33 +89,9 @@ function computeStandings(teams: Team[], matches: MatchRow[]): StandingRow[] {
     away.pointsFor += awayScore
     away.pointsAgainst += homeScore
 
-    const reason = (m.statusReason ?? "").toString()
-    const isNoShow = reason.startsWith("no_presentacion:")
-    const absent = isNoShow ? (reason.split(":")[1] as "home" | "away" | undefined) : undefined
-
-    const homeAbsent = isNoShow && absent === "home"
-    const awayAbsent = isNoShow && absent === "away"
-
-    if (homeScore > awayScore) {
-      home.won += 1
-      home.points += 2
-      if (awayAbsent) {
-        away.np += 1
-        // sin puntos para el ausente
-      } else {
-        away.lost += 1
-        away.points += 1
-      }
-    } else if (awayScore > homeScore) {
-      away.won += 1
-      away.points += 2
-      if (homeAbsent) {
-        home.np += 1
-      } else {
-        home.lost += 1
-        home.points += 1
-      }
-    }
+    const result = matchStandingResult(homeScore, awayScore, m.statusReason)
+    addMatchStandingResult(home, result.home)
+    addMatchStandingResult(away, result.away)
   }
 
   const list = Array.from(rows.values())

@@ -5,6 +5,7 @@ import { createSupabaseAdminClient } from "@/lib/supabase/admin"
 import { createSupabaseServerClient } from "@/lib/supabase/server"
 import { readyNextRound } from "@/lib/olympic-playoffs"
 import { normalNextMatchups, seriesResult, SERIES_RESOLVED_REASON } from "@/lib/playoff-series"
+import { addMatchStandingResult, matchStandingResult } from "@/lib/match-standing-result"
 
 const updateResultSchema = z.object({
   status: z.enum(["programado", "en_juego", "finalizado", "suspendido", "demorado"]).optional(),
@@ -165,32 +166,9 @@ function computeStandings(teamIds: string[], finalMatches: MatchLite[]): Standin
     away.pointsFor += m.away_score
     away.pointsAgainst += m.home_score
 
-    const reason = ((m as any).status_reason as string | null | undefined) ?? null
-    const isNoShow = !!reason && reason.startsWith("no_presentacion:")
-    const absent = isNoShow ? (reason.split(":")[1] as "home" | "away" | undefined) : undefined
-
-    const homeAbsent = isNoShow && absent === "home"
-    const awayAbsent = isNoShow && absent === "away"
-
-    if (m.home_score > m.away_score) {
-      home.won += 1
-      home.points += 2
-      if (awayAbsent) {
-        away.np += 1
-      } else {
-        away.lost += 1
-        away.points += 1
-      }
-    } else {
-      away.won += 1
-      away.points += 2
-      if (homeAbsent) {
-        home.np += 1
-      } else {
-        home.lost += 1
-        home.points += 1
-      }
-    }
+    const result = matchStandingResult(m.home_score, m.away_score, m.status_reason)
+    addMatchStandingResult(home, result.home)
+    addMatchStandingResult(away, result.away)
   }
 
   const list = Array.from(rows.values())
@@ -784,6 +762,19 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
     const requestedStatus = parsed.data.status
     const nextHomeScore = parsed.data.homeScore
     const nextAwayScore = parsed.data.awayScore
+    const statusReason = parsed.data.statusReason ?? existing.status_reason
+    const isDoubleNoShow = statusReason === "no_presentacion:both"
+
+    if (isDoubleNoShow && (
+      existing.phase !== "fase_regular" ||
+      (requestedStatus ?? existing.status) !== "finalizado" ||
+      (nextHomeScore ?? existing.home_score) !== 0 ||
+      (nextAwayScore ?? existing.away_score) !== 0
+    )) {
+      return NextResponse.json({
+        error: "La doble no presentación requiere un partido de fase regular finalizado 0-0.",
+      }, { status: 400 })
+    }
 
     // Para partidos finalizados, el resultado oficial (matches.home_score/away_score)
     // debe coincidir con los puntos sumados por jugador en match_player_stats_planilla.
@@ -794,7 +785,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
       (existing.status === "finalizado" &&
         (parsed.data.homeScore !== undefined || parsed.data.awayScore !== undefined || parsed.data.statusReason !== undefined))
 
-    if (shouldAlignResultWithPlanillaStats) {
+    if (shouldAlignResultWithPlanillaStats && !statusReason?.startsWith("no_presentacion:")) {
       const { data: statsRows, error: statsError } = await auth.adminClient
         .from("match_player_stats_planilla")
         .select("team_id, points")
@@ -868,7 +859,7 @@ export async function PATCH(req: Request, ctx: { params: Promise<{ id: string }>
 
     const justFinalized = requestedStatus === "finalizado" && existing.status !== "finalizado"
 
-    if (justFinalized) {
+    if (justFinalized && !isDoubleNoShow) {
       const homeId = String((updated as any).home_team_id ?? "")
       const awayId = String((updated as any).away_team_id ?? "")
 

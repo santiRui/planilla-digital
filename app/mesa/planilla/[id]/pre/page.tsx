@@ -119,7 +119,7 @@ export default function PrePlanillaPage() {
   const [activeSide, setActiveSide] = useState<Side>("home")
 
   const [noShowDialogOpen, setNoShowDialogOpen] = useState(false)
-  const [noShowAbsentSide, setNoShowAbsentSide] = useState<Side>("home")
+  const [noShowAbsentSide, setNoShowAbsentSide] = useState<Side | "both">("home")
   const [noShowSubmitting, setNoShowSubmitting] = useState(false)
   const [noShowError, setNoShowError] = useState<string | null>(null)
 
@@ -164,8 +164,8 @@ export default function PrePlanillaPage() {
     setNoShowError(null)
     setNoShowSubmitting(true)
 
-    const homeScore = noShowAbsentSide === "home" ? 0 : 20
-    const awayScore = noShowAbsentSide === "away" ? 0 : 20
+    const homeScore = noShowAbsentSide === "away" ? 20 : 0
+    const awayScore = noShowAbsentSide === "home" ? 20 : 0
 
     try {
       const { data: sessionData } = await supabase.auth.getSession()
@@ -1113,7 +1113,7 @@ export default function PrePlanillaPage() {
           </DialogHeader>
 
           <div className="space-y-3">
-            <div className="text-sm">Seleccioná el equipo que no se presentó.</div>
+            <div className="text-sm">Seleccioná quiénes no se presentaron.</div>
 
             <div className="grid gap-2">
               <button
@@ -1134,6 +1134,15 @@ export default function PrePlanillaPage() {
                 <div className="text-xs text-muted-foreground">No se presentó</div>
                 <div className="font-semibold">{awayTeam.name} (VISITANTE)</div>
               </button>
+              <button
+                type="button"
+                className={`rounded-md border px-3 py-2 text-left ${noShowAbsentSide === "both" ? "border-primary" : ""}`}
+                onClick={() => setNoShowAbsentSide("both")}
+                disabled={noShowSubmitting}
+              >
+                <div className="text-xs text-muted-foreground">No se presentó ninguno</div>
+                <div className="font-semibold">Ambos equipos</div>
+              </button>
             </div>
 
             {noShowError && <div className="text-sm text-destructive">{noShowError}</div>}
@@ -1141,10 +1150,16 @@ export default function PrePlanillaPage() {
             <div className="rounded-md border bg-muted/40 p-3 text-sm">
               Resultado:
               <div className="mt-1 font-semibold">
-                {noShowAbsentSide === "home" ? `${awayTeam.name} 20 – 0 ${homeTeam.name}` : `${homeTeam.name} 20 – 0 ${awayTeam.name}`}
+                {noShowAbsentSide === "both"
+                  ? `${homeTeam.name} 0 – 0 ${awayTeam.name}`
+                  : noShowAbsentSide === "home"
+                    ? `${awayTeam.name} 20 – 0 ${homeTeam.name}`
+                    : `${homeTeam.name} 20 – 0 ${awayTeam.name}`}
               </div>
               <div className="mt-1 text-xs text-muted-foreground">
-                El equipo presente suma 2 puntos. El equipo ausente suma NP y 0 puntos.
+                {noShowAbsentSide === "both"
+                  ? "Ambos equipos suman NP y ninguno obtiene puntos de tabla."
+                  : "El equipo presente suma 2 puntos. El equipo ausente suma NP y 0 puntos."}
               </div>
             </div>
           </div>
