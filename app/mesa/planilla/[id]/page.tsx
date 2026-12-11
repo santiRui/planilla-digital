@@ -634,6 +634,7 @@ export default function PlanillaPage() {
   const [paymentsLoading, setPaymentsLoading] = useState(false)
   const [paymentsError, setPaymentsError] = useState<string | null>(null)
   const [paymentsSaving, setPaymentsSaving] = useState(false)
+  const [paymentsSaved, setPaymentsSaved] = useState(false)
   
   // Estados para faltas
   const [showPersonalFoulDialog, setShowPersonalFoulDialog] = useState(false)
@@ -943,7 +944,14 @@ export default function PlanillaPage() {
     }
   }, [matchId, authToken])
 
+  useEffect(() => {
+    if (!paymentsSaved) return
+    const timeout = window.setTimeout(() => setPaymentsSaved(false), 3000)
+    return () => window.clearTimeout(timeout)
+  }, [paymentsSaved])
+
   const handleSavePayments = async () => {
+    setPaymentsSaved(false)
     if (!authToken) {
       setPaymentsError("Tenés que iniciar sesión para registrar pagos.")
       return
@@ -990,6 +998,9 @@ export default function PlanillaPage() {
         setPaymentsError(json?.error ?? "No se pudieron guardar los pagos del partido")
         return
       }
+      setPaymentsSaved(true)
+    } catch (error) {
+      setPaymentsError(error instanceof Error ? error.message : "No se pudieron guardar los pagos del partido")
     } finally {
       setPaymentsSaving(false)
     }
@@ -4228,7 +4239,8 @@ export default function PlanillaPage() {
                             step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={homeCashInput}
-                            onChange={(e) => setHomeCashInput(e.target.value)}
+                            disabled={paymentsSaving}
+                            onChange={(e) => { setHomeCashInput(e.target.value); setPaymentsSaved(false) }}
                           />
                         </div>
                         <div className="flex items-center justify-between gap-2">
@@ -4241,7 +4253,8 @@ export default function PlanillaPage() {
                             step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={homeTransferInput}
-                            onChange={(e) => setHomeTransferInput(e.target.value)}
+                            disabled={paymentsSaving}
+                            onChange={(e) => { setHomeTransferInput(e.target.value); setPaymentsSaved(false) }}
                           />
                         </div>
                       </div>
@@ -4278,7 +4291,8 @@ export default function PlanillaPage() {
                             step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={awayCashInput}
-                            onChange={(e) => setAwayCashInput(e.target.value)}
+                            disabled={paymentsSaving}
+                            onChange={(e) => { setAwayCashInput(e.target.value); setPaymentsSaved(false) }}
                           />
                         </div>
                         <div className="flex items-center justify-between gap-2">
@@ -4291,7 +4305,8 @@ export default function PlanillaPage() {
                             step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={awayTransferInput}
-                            onChange={(e) => setAwayTransferInput(e.target.value)}
+                            disabled={paymentsSaving}
+                            onChange={(e) => { setAwayTransferInput(e.target.value); setPaymentsSaved(false) }}
                           />
                         </div>
                       </div>
@@ -4307,7 +4322,8 @@ export default function PlanillaPage() {
                       type="text"
                       className="h-8 w-full rounded border px-2 text-sm bg-background"
                       value={receiverNameInput}
-                      onChange={(e) => setReceiverNameInput(e.target.value)}
+                      disabled={paymentsSaving}
+                      onChange={(e) => { setReceiverNameInput(e.target.value); setPaymentsSaved(false) }}
                       placeholder="Ej: Juan Pérez"
                     />
                   </div>
@@ -4315,6 +4331,7 @@ export default function PlanillaPage() {
                   {paymentsError && <p className="text-xs text-destructive">{paymentsError}</p>}
 
                   <div className="flex items-center justify-end gap-2">
+                    {paymentsSaved && <span role="status" className="text-xs font-medium text-emerald-700">Pagos guardados</span>}
                     {paymentsLoading && (
                       <span className="text-xs text-muted-foreground">Cargando arancel/pagos...</span>
                     )}
