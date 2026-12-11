@@ -8,6 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 import { useAppStore } from "@/lib/store"
 import { eventsToBackUp } from "@/lib/planilla-local-backup"
+import { pendingEventBatches } from "@/lib/planilla-event-sync"
 import { coachEjectedByTechnicals, isStaffActorId } from "@/lib/mesa-foul-rules"
 import {
   ArrowLeft,
@@ -569,6 +570,9 @@ export default function PlanillaPage() {
   const [selectedFreeThrowFoulId, setSelectedFreeThrowFoulId] = useState<string | null>(null)
   const [localEvents, setLocalEvents] = useState<MatchEvent[]>([])
   const [pendingEventIds, setPendingEventIds] = useState<string[]>([])
+  const pendingSyncRef = useRef(false)
+  const [pendingSyncing, setPendingSyncing] = useState(false)
+  const [pendingSyncProgress, setPendingSyncProgress] = useState<{ done: number; total: number; error: string | null } | null>(null)
   const confirmedEventIdsRef = useRef<Set<string>>(new Set())
   const [confirmedRevision, setConfirmedRevision] = useState(0)
   const [mainTab, setMainTab] = useState<"cancha" | "historial" | "otros" | "configuracion" | "estadisticas">("cancha")
@@ -687,6 +691,80 @@ export default function PlanillaPage() {
     },
     [isOnline, supabase, matchId],
   )
+
+  const syncPendingEvents = useCallback(async (manual = false): Promise<boolean> => {
+    if (pendingSyncRef.current) return false
+    if (!isOnline) {
+      if (manual) setPendingSyncProgress({ done: 0, total: pendingEventIds.length, error: "Sin conexión. No cierres el acta." })
+      return false
+    }
+    let batches: MatchEvent[][]
+    try {
+      batches = pendingEventBatches(localEvents, pendingEventIds)
+    } catch (error) {
+      setPendingSyncProgress({ done: 0, total: pendingEventIds.length, error: error instanceof Error ? error.message : "Faltan jugadas." })
+      return false
+    }
+    if (!batches.length) return true
+    const total = batches.reduce((sum, batch) => sum + batch.length, 0)
+    pendingSyncRef.current = true
+    setPendingSyncing(true)
+    setPendingSyncProgress({ done: 0, total, error: null })
+    let completed = 0
+    let firstError: string | null = null
+    try {
+      const { data } = await supabase.auth.getSession()
+      const token = data.session?.access_token
+      if (!token) throw new Error("Sesión vencida. Iniciá sesión de nuevo sin borrar los datos del sitio.")
+      const sendChunk = async (chunk: MatchEvent[]): Promise<void> => {
+        let canSplit = false
+        const controller = new AbortController()
+        const timeout = setTimeout(() => controller.abort(), 20000)
+        try {
+          const response = await fetch(`/api/mesa/matches/${matchId}/events`, {
+            method: "POST",
+            headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+            body: JSON.stringify({ events: chunk.map((event) => ({ ...event, timestamp: event.timestamp.toISOString() })) }),
+            signal: controller.signal,
+          })
+          const result = await response.json().catch(() => null)
+          canSplit = response.status === 400 || response.status === 409
+          if (!response.ok) throw new Error(result?.error ?? `Error ${response.status} al subir jugadas`)
+          const acknowledged = new Set(result?.acknowledgedIds ?? [])
+          canSplit = true
+          if (chunk.some((event) => !acknowledged.has(event.id))) throw new Error("El servidor no confirmó todas las jugadas.")
+          for (const event of chunk) confirmedEventIdsRef.current.add(event.id)
+          setConfirmedRevision((revision) => revision + 1)
+          setPendingEventIds((previous) => previous.filter((id) => !acknowledged.has(id)))
+          completed += chunk.length
+          setPendingSyncProgress({ done: completed, total, error: firstError })
+        } catch (error) {
+          if (manual && canSplit && chunk.length > 1) {
+            const middle = Math.floor(chunk.length / 2)
+            await sendChunk(chunk.slice(0, middle))
+            await sendChunk(chunk.slice(middle))
+          } else {
+            firstError ??= controller.signal.aborted ? "La conexión tardó demasiado. Intentá de nuevo." :
+              error instanceof Error ? error.message : "No se pudieron subir las jugadas."
+            setPendingSyncProgress({ done: completed, total, error: firstError })
+          }
+        } finally {
+          clearTimeout(timeout)
+        }
+      }
+      for (const batch of batches) {
+        await sendChunk(batch)
+        if (firstError && !manual) break
+      }
+    } catch (error) {
+      firstError = error instanceof Error ? error.message : "No se pudieron subir las jugadas."
+      setPendingSyncProgress({ done: completed, total, error: firstError })
+    } finally {
+      pendingSyncRef.current = false
+      setPendingSyncing(false)
+    }
+    return completed === total && !firstError
+  }, [isOnline, pendingEventIds, localEvents, matchId, supabase])
 
   // Cargar datos del staff seleccionado
   useEffect(() => {
@@ -875,7 +953,7 @@ export default function PlanillaPage() {
       const trimmed = val.trim()
       if (!trimmed) return 0
       const num = Number(trimmed.replace(",", "."))
-      return Number.isFinite(num) && num >= 0 ? num : NaN
+      return Number.isFinite(num) ? num : NaN
     }
 
     const homeCash = parseAmount(homeCashInput)
@@ -884,26 +962,8 @@ export default function PlanillaPage() {
     const awayTransfer = parseAmount(awayTransferInput)
 
     if ([homeCash, homeTransfer, awayCash, awayTransfer].some((n) => Number.isNaN(n))) {
-      setPaymentsError("Todos los montos deben ser números válidos mayores o iguales a 0.")
+      setPaymentsError("Todos los montos deben ser números válidos.")
       return
-    }
-
-    // Validación básica contra arancel: por ahora solo verificamos que cada equipo pague al menos el arancel si no es 0.
-    if (venueFee != null && venueFee > 0) {
-      const homeTotal = homeCash + homeTransfer
-      const awayTotal = awayCash + awayTransfer
-
-      if (homeTotal > 0 && Math.abs(homeTotal - venueFee) > 0.01) {
-        setPaymentsError("La suma de efectivo y transferencia del equipo local debe coincidir con el arancel de la sede.")
-        return
-      }
-
-      if (awayTotal > 0 && Math.abs(awayTotal - venueFee) > 0.01) {
-        setPaymentsError(
-          "La suma de efectivo y transferencia del equipo visitante debe coincidir con el arancel de la sede.",
-        )
-        return
-      }
     }
 
     setPaymentsSaving(true)
@@ -1037,52 +1097,11 @@ export default function PlanillaPage() {
   useEffect(() => {
     if (!actaReady || !isOnline) return
     if (!pendingEventIds.length) return
-    let retrying = false
-
-    const retryPending = async () => {
-      if (retrying) return
-      retrying = true
-      try {
-      console.log("[events] Retry pending events start", { pendingEventIds })
-      const eventsToRetry = localEvents.filter((e) => pendingEventIds.includes(e.id))
-      if (!eventsToRetry.length) {
-        console.log("[events] No local events found for pending ids, clearing queue")
-        setPendingEventIds([])
-        return
-      }
-
-      const succeeded: string[] = []
-      for (const ev of eventsToRetry) {
-        try {
-          const ok = await sendEventToServer(ev)
-          if (ok) {
-            succeeded.push(ev.id)
-          } else {
-            console.warn("[events] Retry send failed, will keep pending", { id: ev.id })
-          }
-        } catch {
-          // se queda pendiente
-          console.error("[events] Retry send threw error", { id: ev.id })
-        }
-      }
-
-      if (succeeded.length) {
-        console.log("[events] Retry succeeded for some events, removing from queue", { succeeded })
-        setPendingEventIds((prev) => prev.filter((id) => !succeeded.includes(id)))
-      }
-      } finally {
-        retrying = false
-      }
-    }
-
-    void retryPending()
-
-    const interval = setInterval(() => {
-      void retryPending()
-    }, 2000)
+    void syncPendingEvents()
+    const interval = setInterval(() => { void syncPendingEvents() }, 10000)
 
     return () => clearInterval(interval)
-  }, [actaReady, isOnline, pendingEventIds, localEvents, sendEventToServer])
+  }, [actaReady, isOnline, pendingEventIds.length, syncPendingEvents])
 
   // Reintentar borrar eventos deshechos cuando volvemos a estar online
   useEffect(() => {
@@ -1340,14 +1359,17 @@ export default function PlanillaPage() {
     setLeaveError(null)
     try {
       if (!isOnline) throw new Error("Estás sin conexión: no cierres el acta hasta sincronizarla.")
-      // Reenviar pendientes y últimas jugadas con UUID: los reintentos son idempotentes.
+      if (pendingEventIds.length && !await syncPendingEvents(true)) {
+        throw new Error("Quedan jugadas sin subir. Usá 'Subir pendientes ahora' y revisá el error antes de salir.")
+      }
+      // Reenviar las últimas jugadas con UUID, incluso si estaban en vuelo al volver.
       const recent = new Set(localEvents.slice(-5).map((event) => event.id))
       const toFlush = localEvents.filter((event) =>
-        pendingEventIds.includes(event.id) || (recent.has(event.id) && /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(event.id)))
+        !pendingEventIds.includes(event.id) && recent.has(event.id) &&
+        /^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(event.id))
       for (const event of toFlush) {
         if (!await sendEventToServer(event)) throw new Error("Quedan jugadas sin subir. Revisá la conexión e intentá nuevamente.")
       }
-      setPendingEventIds((previous) => previous.filter((id) => !toFlush.some((event) => event.id === id)))
       if (!await sendLiveSnapshot()) throw new Error("No se pudo subir el marcador y la formación actual. Intentá nuevamente.")
       router.push("/mesa")
     } catch (error) {
@@ -2122,7 +2144,7 @@ export default function PlanillaPage() {
 
   // Undo last action
   const undoLastAction = () => {
-    if (localEvents.length === 0) return
+    if (localEvents.length === 0 || pendingSyncRef.current) return
 
     const lastEvent = localEvents[localEvents.length - 1]
     const teamSideForEvent: "home" | "away" | null =
@@ -2208,6 +2230,7 @@ export default function PlanillaPage() {
     setPendingFreeThrow(null)
 
     setLocalEvents((prev) => prev.slice(0, -1))
+    setPendingEventIds((prev) => prev.filter((id) => id !== lastEvent.id))
     removeLastMatchEvent(matchId)
 
     if (!isOnline) {
@@ -3141,8 +3164,18 @@ export default function PlanillaPage() {
     <div className="min-h-screen bg-background flex flex-col overflow-hidden">
       {leaveError && <div role="alert" className="bg-destructive px-3 py-2 text-center text-xs text-destructive-foreground">{leaveError}</div>}
       {pendingEventIds.length > 0 && (
-        <div role="status" className="bg-amber-100 px-3 py-1 text-center text-xs text-amber-900">
-          {pendingEventIds.length} jugadas pendientes de subir. No cierres este dispositivo hasta sincronizar.
+        <div role="status" className="bg-amber-100 px-3 py-2 text-center text-xs text-amber-900">
+          <span>{pendingEventIds.length} jugadas pendientes de subir. No cierres este dispositivo hasta sincronizar.</span>
+          <Button size="sm" variant="outline" className="ml-2" disabled={!isOnline || pendingSyncing}
+            onClick={() => void syncPendingEvents(true)}>
+            {pendingSyncing ? "Subiendo..." : "Subir pendientes ahora"}
+          </Button>
+          {pendingSyncProgress && (
+            <span className="block">
+              {pendingSyncProgress.done}/{pendingSyncProgress.total} confirmadas
+              {pendingSyncProgress.error ? ` - ${pendingSyncProgress.error}` : ""}
+            </span>
+          )}
         </div>
       )}
       {storageError && (
@@ -3287,7 +3320,7 @@ export default function PlanillaPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={undoLastAction} disabled={localEvents.length === 0}>
+            <Button variant="ghost" size="sm" onClick={undoLastAction} disabled={localEvents.length === 0 || pendingSyncing}>
               <Undo2 className="h-4 w-4 mr-1" />
               Deshacer
             </Button>
@@ -4135,7 +4168,7 @@ export default function PlanillaPage() {
                 <div className="rounded-md border p-3">
                   <div className="text-sm font-semibold">Acciones</div>
                   <div className="mt-2 grid gap-2">
-                    <Button variant="outline" onClick={undoLastAction} disabled={localEvents.length === 0}>
+                    <Button variant="outline" onClick={undoLastAction} disabled={localEvents.length === 0 || pendingSyncing}>
                       Deshacer
                     </Button>
                     <Button
@@ -4152,7 +4185,7 @@ export default function PlanillaPage() {
                   <div>
                     <div className="text-sm font-semibold">Arancel y pagos</div>
                     <div className="text-xs text-muted-foreground mt-1">
-                      El arancel se toma de la sede del partido. Cada equipo puede pagar en efectivo y/o transferencia.
+                      El arancel de la sede es una referencia. Registrá el monto recibido en efectivo y/o transferencia, sin límites.
                     </div>
                   </div>
 
@@ -4170,7 +4203,7 @@ export default function PlanillaPage() {
                           Local – {homeTeam.name}
                           {venueFee != null && (
                             <span className="text-xs text-muted-foreground ml-1">
-                              (Debe abonar: $
+                              (Referencia: $
                               {(homeMembershipRemainingGames > 0 ? 0 : venueFee).toLocaleString("es-AR", {
                                 maximumFractionDigits: 2,
                               })}
@@ -4192,8 +4225,7 @@ export default function PlanillaPage() {
                           <input
                             id="home-cash"
                             type="number"
-                            min={0}
-                            step="100"
+                            step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={homeCashInput}
                             onChange={(e) => setHomeCashInput(e.target.value)}
@@ -4206,8 +4238,7 @@ export default function PlanillaPage() {
                           <input
                             id="home-transfer"
                             type="number"
-                            min={0}
-                            step="100"
+                            step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={homeTransferInput}
                             onChange={(e) => setHomeTransferInput(e.target.value)}
@@ -4222,7 +4253,7 @@ export default function PlanillaPage() {
                           Visitante – {awayTeam.name}
                           {venueFee != null && (
                             <span className="text-xs text-muted-foreground ml-1">
-                              (Debe abonar: $
+                              (Referencia: $
                               {(awayMembershipRemainingGames > 0 ? 0 : venueFee).toLocaleString("es-AR", {
                                 maximumFractionDigits: 2,
                               })}
@@ -4244,8 +4275,7 @@ export default function PlanillaPage() {
                           <input
                             id="away-cash"
                             type="number"
-                            min={0}
-                            step="100"
+                            step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={awayCashInput}
                             onChange={(e) => setAwayCashInput(e.target.value)}
@@ -4258,8 +4288,7 @@ export default function PlanillaPage() {
                           <input
                             id="away-transfer"
                             type="number"
-                            min={0}
-                            step="100"
+                            step="any"
                             className="h-8 w-32 rounded border px-2 text-right text-sm bg-background"
                             value={awayTransferInput}
                             onChange={(e) => setAwayTransferInput(e.target.value)}

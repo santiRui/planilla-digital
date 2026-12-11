@@ -5,20 +5,37 @@ import { createSupabaseServerClient } from "@/lib/supabase/server"
 
 const upsertPaymentSchema = z.object({
   matchId: z.string().min(1),
-  homeCash: z.number().nonnegative(),
-  homeTransfer: z.number().nonnegative(),
-  awayCash: z.number().nonnegative(),
-  awayTransfer: z.number().nonnegative(),
+  homeCash: z.number().finite(),
+  homeTransfer: z.number().finite(),
+  awayCash: z.number().finite(),
+  awayTransfer: z.number().finite(),
   receiverName: z.string().max(200).optional().nullable(),
 })
 
 async function assertTableOfficial(accessToken: string | null | undefined) {
   const adminClient = createSupabaseAdminClient()
 
-  // Por ahora solo verificamos que venga algún token en el header.
-  // No volvemos a validar la sesión para evitar errores 401 en mesa.
   if (!accessToken) {
     return { ok: false as const, status: 401, error: "No autorizado" }
+  }
+
+  const userClient = createSupabaseServerClient(accessToken)
+  const { data: userData, error: userError } = await userClient.auth.getUser()
+  if (userError || !userData.user) {
+    return { ok: false as const, status: 401, error: "No autorizado" }
+  }
+
+  const { data: profile, error: profileError } = await adminClient
+    .from("profiles")
+    .select("role, is_table_official")
+    .eq("id", userData.user.id)
+    .maybeSingle()
+  if (profileError) {
+    return { ok: false as const, status: 400, error: profileError.message }
+  }
+  if (profile?.role !== "admin" && profile?.role !== "oficial_mesa" &&
+      !(profile?.role === "arbitro" && profile?.is_table_official)) {
+    return { ok: false as const, status: 403, error: "Prohibido" }
   }
 
   return { ok: true as const, adminClient }

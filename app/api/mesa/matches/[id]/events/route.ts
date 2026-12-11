@@ -2,6 +2,7 @@ import { NextResponse } from "next/server"
 import { z } from "zod"
 import { createSupabaseAdminClient } from "@/lib/supabase/admin"
 import { createSupabaseServerClient } from "@/lib/supabase/server"
+import { stableEventId } from "@/lib/mesa-event-id"
 
 const eventSchema = z.object({
   id: z.string(),
@@ -36,10 +37,6 @@ const eventSchema = z.object({
   gameTime: z.string(),
   timestamp: z.string().datetime().optional().nullable(),
 })
-
-function isUuid(value: string) {
-  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
-}
 
 export async function GET(req: Request, ctx: { params: Promise<{ id: string }> }) {
   try {
@@ -148,6 +145,49 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     }
 
     const body = await req.json().catch(() => null)
+    if (Array.isArray(body?.events)) {
+      const batch = z.array(eventSchema).min(1).max(50).safeParse(body.events)
+      if (!batch.success) {
+        return NextResponse.json({ error: "Lote inválido", details: batch.error.flatten() }, { status: 400 })
+      }
+      if (batch.data.some((event) => event.matchId !== matchId) ||
+        new Set(batch.data.map((event) => event.id)).size !== batch.data.length) {
+        return NextResponse.json({ error: "Partido o IDs de jugadas inválidos" }, { status: 400 })
+      }
+      const rows = []
+      for (const ev of batch.data) {
+        const actorCode = ev.type === "foul" && typeof ev.playerId === "string" &&
+          ["tech", "assist", "bench"].some((kind) => ev.playerId === `${kind}-${ev.teamId}`)
+          ? ev.playerId : null
+        if (ev.type === "foul" && typeof ev.playerId === "string" &&
+          /^(tech|assist|bench)-/.test(ev.playerId) && !actorCode) {
+          return NextResponse.json({ error: "Personal técnico de otro equipo" }, { status: 400 })
+        }
+        rows.push({
+          id: stableEventId(matchId, ev.id),
+          match_id: matchId, team_id: ev.teamId,
+          player_id: ev.type === "timeout" || actorCode ? null : ev.playerId ?? null,
+          type: ev.type, points: ev.points ?? null, period: ev.period, game_time: ev.gameTime,
+          occurred_at: ev.timestamp ? new Date(ev.timestamp).toISOString() : new Date().toISOString(),
+          created_by: auth.callerId, shot_type: ev.shotType ?? null, made: ev.made ?? null,
+          x: ev.x ?? null, y: ev.y ?? null, rebound_type: ev.reboundType ?? null,
+          foul_type: ev.foulType ?? null, victim_team_id: ev.victimTeamId ?? null,
+          victim_player_id: ev.victimPlayerId ?? null,
+          ...(actorCode ? { actor_code: actorCode } : {}),
+        })
+      }
+      // PostgREST requiere las mismas columnas en cada fila del lote.
+      for (const group of [
+        rows.filter((row) => !("actor_code" in row)),
+        rows.filter((row) => "actor_code" in row),
+      ]) {
+        if (!group.length) continue
+        const { error } = await auth.adminClient.from("match_events")
+          .upsert(group, { onConflict: "id", ignoreDuplicates: true })
+        if (error) return NextResponse.json({ error: error.message }, { status: 400 })
+      }
+      return NextResponse.json({ acknowledgedIds: batch.data.map((event) => event.id) })
+    }
     const parsed = eventSchema.safeParse(body?.event ?? body)
 
     if (!parsed.success) {
@@ -171,9 +211,8 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     const occurredAt = ev.timestamp ? new Date(ev.timestamp) : new Date()
 
     const insertRow: any = {
-      // Si el cliente manda un UUID estable, usamos ese id para que el insert sea idempotente.
-      // Para ids legacy (ej: "ev-..."), dejamos que la BD genere el uuid.
-      id: isUuid(ev.id) ? ev.id : undefined,
+      // Los IDs legacy también obtienen un UUID estable para no duplicar reintentos.
+      id: stableEventId(matchId, ev.id),
       match_id: ev.matchId,
       team_id: ev.teamId,
       // Tiempos muertos viejos usaban teamId como playerId y fallaban el FK de players.
@@ -196,28 +235,19 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     }
     if (actorCode) insertRow.actor_code = actorCode
 
-    if (insertRow.id === undefined) {
-      delete insertRow.id
-    }
-
     const selectColumns = actorCode
       ? "id, match_id, team_id, player_id, actor_code, type, points, period, game_time, occurred_at, created_by, shot_type, made, x, y, rebound_type, foul_type, victim_team_id, victim_player_id"
       : "id, match_id, team_id, player_id, type, points, period, game_time, occurred_at, created_by, shot_type, made, x, y, rebound_type, foul_type, victim_team_id, victim_player_id"
-    const { data, error } = insertRow.id
-      ? await (auth.adminClient.from("match_events") as any)
-          .upsert(insertRow, { onConflict: "id" })
-          .select(selectColumns)
-          .single()
-      : await (auth.adminClient.from("match_events") as any)
-          .insert(insertRow)
-          .select(selectColumns)
-          .single()
+    const { data, error } = await (auth.adminClient.from("match_events") as any)
+      .upsert(insertRow, { onConflict: "id", ignoreDuplicates: true })
+      .select(selectColumns)
+      .maybeSingle()
 
-    if (error || !data) {
+    if (error) {
       return NextResponse.json({ error: error?.message ?? "No se pudo insertar evento" }, { status: 400 })
     }
 
-    return NextResponse.json({ event: data })
+    return NextResponse.json({ event: data, acknowledgedId: ev.id })
   } catch (e) {
     const message = e instanceof Error ? e.message : "Error interno"
     console.error("POST /api/mesa/matches/[id]/events failed:", e)
