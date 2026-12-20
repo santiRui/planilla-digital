@@ -63,6 +63,47 @@ export async function POST(req: Request, ctx: { params: Promise<{ id: string }> 
     }
 
     const body = await req.json().catch(() => null)
+    if (body?.live === true) {
+      const liveRequest = jerseyRequestSchema.safeParse(body)
+      if (!liveRequest.success) {
+        return NextResponse.json({ error: "Datos inválidos", details: liveRequest.error.flatten() }, { status: 400 })
+      }
+      const changes = "changes" in liveRequest.data ? liveRequest.data.changes : [liveRequest.data]
+      if (new Set(changes.map((change) => change.playerId)).size !== changes.length) {
+        return NextResponse.json({ error: "Un jugador aparece mas de una vez" }, { status: 400 })
+      }
+      if (auth.role !== "admin") {
+        const { data: assignment, error: assignmentError } = await auth.adminClient
+          .from("match_official_assignments")
+          .select("id")
+          .eq("match_id", matchId)
+          .eq("user_id", auth.callerId)
+          .eq("role", "oficial_mesa")
+          .maybeSingle()
+        if (assignmentError) return NextResponse.json({ error: assignmentError.message }, { status: 400 })
+        if (!assignment) return NextResponse.json({ error: "No estás asignado como oficial de mesa a este partido" }, { status: 403 })
+      }
+
+      const { data, error } = await auth.adminClient.rpc("update_live_match_jerseys", {
+        p_match_id: matchId,
+        p_changes: changes.map(({ playerId, jerseyNumber }) => ({
+          player_id: playerId, jersey_number: jerseyNumber,
+        })),
+      })
+      if (error) {
+        if (error.code === "23505") {
+          return NextResponse.json({ error: "Ese dorsal ya pertenece a otro jugador del equipo" }, { status: 409 })
+        }
+        if (error.code === "42883" || error.code === "PGRST202") {
+          return NextResponse.json({ error: "Falta aplicar live_match_jersey_migration.sql en Supabase." }, { status: 503 })
+        }
+        return NextResponse.json({ error: error.message }, { status: 400 })
+      }
+      if (!data || typeof data !== "object" || !("homeState" in data) || !("awayState" in data)) {
+        return NextResponse.json({ error: "No se pudo confirmar el nuevo dorsal" }, { status: 500 })
+      }
+      return NextResponse.json({ ok: true, jerseys: changes, ...data })
+    }
     const parsed = jerseyRequestSchema.safeParse(body)
 
     if (!parsed.success) {

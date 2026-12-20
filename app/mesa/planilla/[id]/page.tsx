@@ -8,6 +8,10 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 import { useAppStore } from "@/lib/store"
 import { eventsToBackUp } from "@/lib/planilla-local-backup"
+import { filterPlayerHistory } from "@/lib/planilla-history-filter"
+import { mergePeriodMarkers, periodHistoryEntries, periodMarkerTitle, recordPeriodMarker, type PeriodMarker } from "@/lib/planilla-period-markers"
+import { parsePendingJerseys, queueJerseyChange, queueJerseyCorrections, withPendingJerseys, type PendingJerseyChange } from "@/lib/planilla-jersey-queue"
+import { jerseyConflicts } from "@/lib/preplanilla-jerseys"
 import { pendingEventBatches } from "@/lib/planilla-event-sync"
 import { coachEjectedByTechnicals, isStaffActorId } from "@/lib/mesa-foul-rules"
 import {
@@ -24,6 +28,12 @@ import {
   AlertTriangle,
   Check,
   X as XIcon,
+  Hand,
+  Shield,
+  Timer,
+  ArrowUpRight,
+  ArrowDownRight,
+  MoveRight,
 } from "lucide-react"
 import {
   AlertDialog,
@@ -42,6 +52,100 @@ import type { Player, MatchEvent } from "@/lib/types"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
 
 type SyncStatus = "synced" | "pending" | "syncing" | "error"
+
+type HistoryBadgeType = MatchEvent["type"] | "foul_received" | "block_received"
+
+function HistoryShotIcon({ scored, color }: { scored: boolean; color: string }) {
+  return (
+    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M42 6v34M21 20h21M23 22l3 15h11l3-15M27 24l2 10m7-10-2 10" />
+      {scored ? (
+        <>
+          <path d="M6 12c8-8 18-7 23 1m-4-2 4 2-1-5" opacity=".75" />
+          <circle cx="31" cy="28" r="6" fill={color} />
+          <path d="M25 28h12M31 22v12M29 39v3m5-3v3" />
+        </>
+      ) : (
+        <>
+          <path d="M8 6c8-4 16 0 18 8" opacity=".65" />
+          <circle cx="12" cy="14" r="6" fill={color} />
+          <path d="M6 14h12M12 8v12M20 16l-3 4m4 2-4 1M15 24l-8 9m0 0 6-1m-6 1 1-6" />
+        </>
+      )}
+    </svg>
+  )
+}
+
+function HistoryPossessionIcon({ recovered, color }: { recovered: boolean; color: string }) {
+  return recovered ? (
+    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M6 38c-4-9-2-18 6-24L25 5c3-2 5 1 3 4l-5 7h15a3 3 0 0 1 0 6H27h14a3 3 0 0 1 0 6H27h12a3 3 0 0 1 0 6H26h8a3 3 0 0 1 0 6H19c-5 0-10-1-13-2z" />
+    </svg>
+  ) : (
+    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M5 27l4 15 8-16 5 16 8-19M25 18l4-3" />
+      <circle cx="36" cy="11" r="7" fill={color} />
+      <path d="M30 8c4 1 7 4 10 8M34 5c2 4 2 8 0 13M29 13c6-3 9-3 14-1" />
+    </svg>
+  )
+}
+
+function HistoryFoulIcon({ received }: { received: boolean }) {
+  return received ? (
+    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M15 8l6 4h6l6-4 9 8-5 8-4-2v18H15V22l-4 2-5-8zM21 12c0 4 6 4 6 0" />
+      <path d="M3 26l8 3M3 33l8-1m-5 8 7-4" />
+    </svg>
+  ) : (
+    <span className="relative block size-10">
+      <Hand className="absolute bottom-0 left-0 size-8 rotate-45" strokeWidth={2} />
+      <svg className="absolute right-0 top-0 size-5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
+        <path d="m7 7 2-5m4 8 5-2m-8 5 4 5" />
+      </svg>
+    </span>
+  )
+}
+
+function HistoryReboundIcon({ color }: { color: string }) {
+  return (
+    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M41 5v26M21 15h20M24 16l2 10h12l2-10" />
+      <path d="M25 18l12 8m2-8-12 8m3-9 1 9m4-9-1 9" strokeWidth="1.5" />
+      <circle cx="21" cy="25" r="6" fill={color} />
+      <path d="M15 25h12M21 19v12" />
+    </svg>
+  )
+}
+
+function HistoryEventBadge({ type, color, made }: {
+  type: HistoryBadgeType
+  color: string
+  made?: boolean
+}) {
+  const isShot = type === "points" || type === "shot" || type === "free_throw"
+  let icon: React.ReactNode
+  if (isShot) icon = <HistoryShotIcon scored={type === "points" || !!made} color={color} />
+  else if (type === "rebound") icon = <HistoryReboundIcon color={color} />
+  else if (type === "foul" || type === "foul_received") icon = <HistoryFoulIcon received={type === "foul_received"} />
+  else if (type === "turnover" || type === "steal") icon = <HistoryPossessionIcon recovered={type === "steal"} color={color} />
+  else if (type === "block" || type === "block_received") icon = <Shield className="size-5" strokeWidth={2} />
+  else if (type === "substitution_in") icon = <ArrowUpRight className="size-5" strokeWidth={2.5} />
+  else if (type === "substitution_out") icon = <ArrowDownRight className="size-5" strokeWidth={2.5} />
+  else if (type === "timeout") icon = <Timer className="size-5" strokeWidth={2} />
+  else if (type === "assist") icon = <MoveRight className="size-5" strokeWidth={2} />
+  else icon = <Hand className="size-5" strokeWidth={2} />
+
+  const detail = type === "block" ? <ArrowUpRight className="size-3" strokeWidth={3} />
+    : type === "block_received" ? <ArrowDownRight className="size-3" strokeWidth={3} />
+      : null
+
+  return (
+    <span aria-hidden="true" className="relative mt-0.5 flex size-11 shrink-0 items-center justify-center rounded-xl text-white" style={{ backgroundColor: color }}>
+      {icon}
+      {detail && <span className="absolute -bottom-1 -right-1 flex size-4 items-center justify-center rounded-full border border-current bg-background text-foreground">{detail}</span>}
+    </span>
+  )
+}
 
 type DbMatchRow = {
   id: string
@@ -110,6 +214,7 @@ type PersistedMatchState = {
   } | null
   lastScoreFlash: { teamSide: "home" | "away"; points: 2 | 3 } | null
   localEvents: MatchEvent[]
+  periodMarkers?: PeriodMarker[]
   mainTab: "cancha" | "historial" | "otros" | "configuracion" | "estadisticas"
   onCourtPlayers: { home: string[]; away: string[] }
   timeoutDialogTeamSide: "home" | "away" | null
@@ -200,6 +305,19 @@ export default function PlanillaPage() {
   const [startRegisteredFromMesa, setStartRegisteredFromMesa] = useState(false)
 
   const [remotePrePlanillaData, setRemotePrePlanillaData] = useState<any>(null)
+  const [livePrePlanillaData, setLivePrePlanillaData] = useState<any>(null)
+  const [pendingJerseyChanges, setPendingJerseyChanges] = useState<PendingJerseyChange[]>(() => {
+    if (typeof window === "undefined") return []
+    try {
+      return parsePendingJerseys(window.localStorage.getItem(`planilla-pending-jerseys:${matchId}`))
+    } catch {
+      return []
+    }
+  })
+  const jerseySyncRef = useRef(false)
+  const [jerseySyncing, setJerseySyncing] = useState(false)
+  const [jerseySyncError, setJerseySyncError] = useState<string | null>(null)
+  const [jerseyAutoBlocked, setJerseyAutoBlocked] = useState(false)
   const [prePlanillaReady, setPrePlanillaReady] = useState(false)
   // Mantener estable la selección evita volver a cargar staff en cada segundo del reloj.
   const localPrePlanillaData = useMemo(() => {
@@ -212,13 +330,19 @@ export default function PlanillaPage() {
       return null
     }
   }, [matchId, resumeFromServer])
-  const prePlanillaData = localPrePlanillaData ?? remotePrePlanillaData
+  const confirmedPrePlanillaData = livePrePlanillaData ?? remotePrePlanillaData ?? localPrePlanillaData
+  const prePlanillaData = useMemo(() => withPendingJerseys(confirmedPrePlanillaData, pendingJerseyChanges),
+    [confirmedPrePlanillaData, pendingJerseyChanges])
+  // Un dorsal provisional no debe volver a cargar el acta ni pisar jugadas locales.
+  const prePlanillaDataRef = useRef(prePlanillaData)
+  prePlanillaDataRef.current = prePlanillaData
 
   useEffect(() => {
-    if (localPrePlanillaData || storeMatch) {
+    if (storeMatch) {
       setPrePlanillaReady(true)
       return
     }
+    if (localPrePlanillaData) setPrePlanillaReady(true)
     let cancelled = false
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 15000)
@@ -240,7 +364,7 @@ export default function PlanillaPage() {
         if (!json?.homeState || !json?.awayState) throw new Error("La preplanilla guardada está incompleta.")
         if (!cancelled) setRemotePrePlanillaData({ home: json.homeState, away: json.awayState })
       } catch (error) {
-        if (!cancelled) setDbError(controller.signal.aborted
+        if (!cancelled && !localPrePlanillaData) setDbError(controller.signal.aborted
           ? "La conexión tardó demasiado al cargar la preplanilla. Actualizá la página para reintentar."
           : error instanceof Error ? error.message : "No se pudo cargar la preplanilla.")
       } finally {
@@ -569,6 +693,14 @@ export default function PlanillaPage() {
   const [freeThrowAttempts, setFreeThrowAttempts] = useState<Record<1 | 2 | 3, "made" | "missed" | null>>({ 1: null, 2: null, 3: null })
   const [selectedFreeThrowFoulId, setSelectedFreeThrowFoulId] = useState<string | null>(null)
   const [localEvents, setLocalEvents] = useState<MatchEvent[]>([])
+  const [periodMarkers, setPeriodMarkers] = useState<PeriodMarker[]>([])
+  const [historySearch, setHistorySearch] = useState("")
+  const filteredHistoryEvents = useMemo(() =>
+    filterPlayerHistory(localEvents, [...homePlayers, ...awayPlayers], historySearch),
+  [localEvents, homePlayers, awayPlayers, historySearch])
+  const historyEntries = useMemo(() =>
+    periodHistoryEntries(filteredHistoryEvents, periodMarkers, Boolean(historySearch.trim())),
+  [filteredHistoryEvents, periodMarkers, historySearch])
   const [pendingEventIds, setPendingEventIds] = useState<string[]>([])
   const pendingSyncRef = useRef(false)
   const [pendingSyncing, setPendingSyncing] = useState(false)
@@ -576,6 +708,18 @@ export default function PlanillaPage() {
   const confirmedEventIdsRef = useRef<Set<string>>(new Set())
   const [confirmedRevision, setConfirmedRevision] = useState(0)
   const [mainTab, setMainTab] = useState<"cancha" | "historial" | "otros" | "configuracion" | "estadisticas">("cancha")
+  const changeMainTab = (value: string) => {
+    if (value === "historial" && mainTab !== "historial") setHistorySearch("")
+    setMainTab(value as typeof mainTab)
+  }
+  const [jerseyEditor, setJerseyEditor] = useState<{ side: "home" | "away"; playerId: string } | null>(null)
+  const [jerseyInput, setJerseyInput] = useState("")
+  const [jerseyError, setJerseyError] = useState<string | null>(null)
+  const [jerseyConflictDialog, setJerseyConflictDialog] = useState<{
+    side: "home" | "away"
+    edits: Record<string, string>
+    error: string | null
+  } | null>(null)
   // Sustituciones: jugadores en cancha y diálogo
   const [onCourtPlayers, setOnCourtPlayers] = useState<{ home: string[]; away: string[] }>({ home: [], away: [] })
   const [showSubsDialog, setShowSubsDialog] = useState(false)
@@ -692,6 +836,179 @@ export default function PlanillaPage() {
     },
     [isOnline, supabase, matchId],
   )
+
+  const persistJerseyQueue = useCallback((changes: PendingJerseyChange[]) => {
+    try {
+      if (changes.length) {
+        window.localStorage.setItem(`planilla-pending-jerseys:${matchId}`, JSON.stringify(changes))
+      } else {
+        window.localStorage.removeItem(`planilla-pending-jerseys:${matchId}`)
+      }
+    } catch {
+      setStorageError("No se pudo respaldar el cambio de dorsal en este dispositivo. Podés seguir jugando, pero no cierres ni recargues el acta hasta sincronizar.")
+    }
+  }, [matchId])
+
+  const getLiveJerseyConflicts = (side: "home" | "away", edits: Record<string, number> = {}) => {
+    const roster = side === "home" ? dbHomePlayers : dbAwayPlayers
+    const selected = side === "home" ? homePlayers : awayPlayers
+    return jerseyConflicts(
+      roster,
+      prePlanillaData?.[side]?.selectedPlayerIds ?? selected.map((player) => player.id),
+      { ...(prePlanillaData?.[side]?.jerseyByPlayerId ?? {}), ...edits },
+    )
+  }
+
+  const saveLiveJersey = () => {
+    if (!jerseyEditor || jerseySyncing) return
+    const number = Number(jerseyInput.trim())
+    if (!jerseyInput.trim() || !Number.isInteger(number) || number < 0 || number > 999) {
+      setJerseyError("Ingresá un dorsal entero entre 0 y 999.")
+      return
+    }
+    const roster = jerseyEditor.side === "home" ? dbHomePlayers : dbAwayPlayers
+    const selected = jerseyEditor.side === "home" ? homePlayers : awayPlayers
+    const player = selected.find((candidate) => candidate.id === jerseyEditor.playerId)
+    if (!player || match?.status !== "en_juego") {
+      setJerseyError("Este jugador ya no está disponible para el partido en juego.")
+      return
+    }
+    if (number === player.jerseyNumber) {
+      setJerseyEditor(null)
+      return
+    }
+    if (getLiveJerseyConflicts(jerseyEditor.side, { [player.id]: number }).length) {
+      setJerseyConflictDialog({ side: jerseyEditor.side, edits: { [player.id]: jerseyInput }, error: null })
+      setJerseyEditor(null)
+      return
+    }
+    const confirmedNumber = confirmedPrePlanillaData?.[jerseyEditor.side]?.jerseyByPlayerId?.[player.id] ??
+      roster.find((candidate) => candidate.id === player.id)?.jerseyNumber ?? player.jerseyNumber
+    const next = queueJerseyChange(pendingJerseyChanges,
+      { side: jerseyEditor.side, playerId: player.id, jerseyNumber: number }, confirmedNumber)
+    if (next.length > 30) {
+      setJerseyError("Hay demasiados dorsales pendientes. Sincronizá los anteriores antes de continuar.")
+      return
+    }
+    persistJerseyQueue(next)
+    setPendingJerseyChanges(next)
+    setJerseyAutoBlocked(false)
+    setJerseySyncError(null)
+    setJerseyError(null)
+    setJerseyEditor(null)
+  }
+
+  const saveConflictJerseys = () => {
+    if (!jerseyConflictDialog || jerseySyncing || match?.status !== "en_juego") return
+    const { side, edits } = jerseyConflictDialog
+    const roster = side === "home" ? dbHomePlayers : dbAwayPlayers
+    const changes: { playerId: string; jerseyNumber: number }[] = []
+    for (const [playerId, value] of Object.entries(edits)) {
+      const number = Number(value.trim())
+      if (!roster.some((player) => player.id === playerId) || !value.trim() ||
+        !Number.isInteger(number) || number < 0 || number > 999) {
+        setJerseyConflictDialog((prev) => prev && { ...prev, error: "Ingresá dorsales enteros entre 0 y 999." })
+        return
+      }
+      changes.push({ playerId, jerseyNumber: number })
+    }
+    const conflicts = getLiveJerseyConflicts(side, Object.fromEntries(
+      changes.map(({ playerId, jerseyNumber }) => [playerId, jerseyNumber]),
+    ))
+    if (conflicts.length) {
+      setJerseyConflictDialog((prev) => prev && {
+        ...prev, error: `El dorsal ${conflicts.map((group) => group.number).join(", ")} sigue repetido. Corregí los jugadores indicados.`,
+      })
+      return
+    }
+    const proposed = {
+      ...(prePlanillaData?.[side]?.jerseyByPlayerId ?? {}),
+      ...Object.fromEntries(changes.map(({ playerId, jerseyNumber }) => [playerId, jerseyNumber])),
+    }
+    const next = queueJerseyCorrections(
+      pendingJerseyChanges, side, roster, confirmedPrePlanillaData?.[side]?.jerseyByPlayerId ?? {}, proposed,
+    )
+    if (next.length > 30) {
+      setJerseyConflictDialog((prev) => prev && {
+        ...prev, error: "Hay demasiados dorsales pendientes. Sincronizá los anteriores antes de continuar.",
+      })
+      return
+    }
+    persistJerseyQueue(next)
+    setPendingJerseyChanges(next)
+    setJerseyAutoBlocked(false)
+    setJerseySyncError(null)
+    setJerseyConflictDialog(null)
+  }
+
+  const syncPendingJerseys = useCallback(async (manual = false): Promise<boolean> => {
+    if (!pendingJerseyChanges.length) return true
+    if (jerseySyncRef.current || !isOnline || storeMatch) return false
+    const changes = pendingJerseyChanges
+    jerseySyncRef.current = true
+    setJerseySyncing(true)
+    if (manual) setJerseyAutoBlocked(false)
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 15000)
+    try {
+      const { data } = await supabase.auth.getSession()
+      const token = data.session?.access_token
+      if (!token) throw new Error("La sesión venció. Volvé a iniciarla sin borrar los datos del sitio.")
+      const response = await fetch(`/api/mesa/matches/${matchId}/jerseys`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          live: true,
+          changes: changes.map(({ playerId, jerseyNumber }) => ({ playerId, jerseyNumber })),
+        }),
+        signal: controller.signal,
+      })
+      const result = await response.json().catch(() => null)
+      if (!response.ok) {
+        if ([400, 403, 404, 409, 503].includes(response.status)) setJerseyAutoBlocked(true)
+        throw new Error(result?.error ?? "No se pudieron confirmar los dorsales.")
+      }
+      if (!result?.homeState || !result?.awayState || changes.some((change) =>
+        result[change.side === "home" ? "homeState" : "awayState"]?.jerseyByPlayerId?.[change.playerId] !== change.jerseyNumber)) {
+        throw new Error("El servidor no confirmó todos los dorsales. Intentá nuevamente.")
+      }
+      const saved = { home: result.homeState, away: result.awayState }
+      setLivePrePlanillaData(saved)
+      for (const side of ["home", "away"] as const) {
+        const updates = new Map(changes.filter((change) => change.side === side)
+          .map((change) => [change.playerId, change.jerseyNumber]))
+        const updateRoster = (current: Player[]) => current.map((player) =>
+          updates.has(player.id) ? { ...player, jerseyNumber: updates.get(player.id)! } : player)
+        if (side === "home") setDbHomePlayers(updateRoster)
+        else setDbAwayPlayers(updateRoster)
+      }
+      try {
+        window.localStorage.setItem(`preplanilla:${matchId}`, JSON.stringify(saved))
+      } catch {
+        setStorageError("Los dorsales se guardaron en el servidor, pero no pudo actualizarse la copia local. No recargues sin conexión.")
+      }
+      persistJerseyQueue([])
+      setPendingJerseyChanges([])
+      setJerseySyncError(null)
+      return true
+    } catch (error) {
+      setJerseySyncError(controller.signal.aborted
+        ? "La conexión tardó demasiado. Se volverá a intentar; no cierres el acta."
+        : error instanceof Error ? error.message : "No se pudieron confirmar los dorsales.")
+      return false
+    } finally {
+      clearTimeout(timeout)
+      jerseySyncRef.current = false
+      setJerseySyncing(false)
+    }
+  }, [pendingJerseyChanges, isOnline, storeMatch, supabase, matchId, persistJerseyQueue])
+
+  useEffect(() => {
+    if (!actaReady || !isOnline || !pendingJerseyChanges.length || jerseyAutoBlocked || storeMatch) return
+    void syncPendingJerseys()
+    const interval = setInterval(() => { void syncPendingJerseys() }, 10000)
+    return () => clearInterval(interval)
+  }, [actaReady, isOnline, pendingJerseyChanges, jerseyAutoBlocked, storeMatch, syncPendingJerseys])
 
   const syncPendingEvents = useCallback(async (manual = false): Promise<boolean> => {
     if (pendingSyncRef.current) return false
@@ -868,6 +1185,7 @@ export default function PlanillaPage() {
         timestamp: new Date(e.timestamp),
       }))
       setLocalEvents(restoredEvents)
+      setPeriodMarkers(mergePeriodMarkers(data.periodMarkers))
       setPendingEventIds(data.pendingEventIds ?? [])
       setPendingDeleteEventIds(data.pendingDeleteEventIds ?? [])
       if (data.playerSeconds) {
@@ -1029,6 +1347,7 @@ export default function PlanillaPage() {
       localEvents: storeMatch
         ? localEvents
         : eventsToBackUp(localEvents, confirmedEventIdsRef.current, pendingEventIds),
+      periodMarkers,
       mainTab,
       onCourtPlayers,
       timeoutDialogTeamSide,
@@ -1087,6 +1406,7 @@ export default function PlanillaPage() {
     pendingFreeThrow,
     lastScoreFlash,
     localEvents,
+    periodMarkers,
     mainTab,
     onCourtPlayers,
     timeoutDialogTeamSide,
@@ -1169,6 +1489,7 @@ export default function PlanillaPage() {
     let cancelled = false
 
     const loadActa = async () => {
+      const preplanillaForLoad = prePlanillaDataRef.current
       try {
         const { data: sessionData } = await supabase.auth.getSession()
         const token = sessionData.session?.access_token
@@ -1223,6 +1544,7 @@ export default function PlanillaPage() {
         ])))
 
         const snapshot = live?.live_state as Partial<PersistedMatchState> | null
+        setPeriodMarkers(mergePeriodMarkers(local?.periodMarkers, snapshot?.periodMarkers))
         const localIsNewer = Boolean(local?.savedAt && live?.live_updated_at &&
           Date.parse(local.savedAt) > Date.parse(live.live_updated_at))
         const preferLocal = Boolean(local && ((local.pendingEventIds?.length ?? 0) > 0 || localIsNewer))
@@ -1249,8 +1571,8 @@ export default function PlanillaPage() {
             setPendingFreeThrow(snapshot.pendingFreeThrow ?? null)
           } else if (merged.length) {
             const court = {
-              home: prePlanillaData?.home?.starters?.length ? [...prePlanillaData.home.starters] : homePlayers.slice(0, 5).map((p) => p.id),
-              away: prePlanillaData?.away?.starters?.length ? [...prePlanillaData.away.starters] : awayPlayers.slice(0, 5).map((p) => p.id),
+              home: preplanillaForLoad?.home?.starters?.length ? [...preplanillaForLoad.home.starters] : homePlayers.slice(0, 5).map((p) => p.id),
+              away: preplanillaForLoad?.away?.starters?.length ? [...preplanillaForLoad.away.starters] : awayPlayers.slice(0, 5).map((p) => p.id),
             }
             for (const event of merged) {
               const side = event.teamId === homeTeam.id ? "home" : event.teamId === awayTeam.id ? "away" : null
@@ -1269,7 +1591,7 @@ export default function PlanillaPage() {
 
     void loadActa()
     return () => { cancelled = true }
-  }, [matchId, supabase, localRestoreDone, prePlanillaReady, homeTeam?.id, awayTeam?.id, match?.id, prePlanillaData, storeMatch])
+  }, [matchId, supabase, localRestoreDone, prePlanillaReady, homeTeam?.id, awayTeam?.id, match?.id, storeMatch])
 
   const livePayloadRef = useRef({
     homeScore,
@@ -1279,6 +1601,7 @@ export default function PlanillaPage() {
     state: {
       onCourtPlayers,
       playerSeconds,
+      periodMarkers,
       selectedTeam,
       selectedPlayerId,
       pendingReboundTeamId,
@@ -1293,7 +1616,7 @@ export default function PlanillaPage() {
   livePayloadRef.current = {
     homeScore, awayScore, period, gameTime: Math.floor(gameTime),
     state: {
-      onCourtPlayers, playerSeconds, selectedTeam, selectedPlayerId,
+      onCourtPlayers, playerSeconds, periodMarkers, selectedTeam, selectedPlayerId,
       pendingReboundTeamId, pendingPersonalFoul, pendingBlock, pendingTurnover,
       pendingAssistTeamId, pendingAssistScorerId, pendingFreeThrow,
     },
@@ -1372,6 +1695,9 @@ export default function PlanillaPage() {
       if (!isOnline) throw new Error("Estás sin conexión: no cierres el acta hasta sincronizarla.")
       if (pendingEventIds.length && !await syncPendingEvents(true)) {
         throw new Error("Quedan jugadas sin subir. Usá 'Subir pendientes ahora' y revisá el error antes de salir.")
+      }
+      if (pendingJerseyChanges.length && !await syncPendingJerseys(true)) {
+        throw new Error("Quedan dorsales sin confirmar. Resolvé el error y reintentá antes de salir.")
       }
       // Reenviar las últimas jugadas con UUID, incluso si estaban en vuelo al volver.
       const recent = new Set(localEvents.slice(-5).map((event) => event.id))
@@ -2359,6 +2685,9 @@ export default function PlanillaPage() {
       if (pendingEventIds.length > 0) {
         throw new Error("Hay jugadas pendientes de subir. Esperá a que se sincronicen antes de finalizar.")
       }
+      if (pendingJerseyChanges.length > 0 || jerseySyncRef.current) {
+        throw new Error("Hay dorsales pendientes de confirmar. Podés seguir jugando, pero sincronizalos antes de finalizar.")
+      }
       const trimmedObservations = observations.trim()
       let statusReason: string | undefined
       if (signedUnderProtest && trimmedObservations) {
@@ -2966,6 +3295,11 @@ export default function PlanillaPage() {
               </div>
             </div>
             <div className="flex items-center gap-1 ml-2">
+              {pendingJerseyChanges.some((entry) => entry.playerId === player.id) && (
+                <span title="Dorsal pendiente de confirmar" className="text-[10px] font-semibold text-amber-700">
+                  pend.
+                </span>
+              )}
               {player.isFederated && (
                 <span
                   className="rounded-full bg-blue-600 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white"
@@ -3170,6 +3504,22 @@ export default function PlanillaPage() {
     : ""
 
   const foulAlertSideLabel = teamFoulAlert ? (teamFoulAlert.side === "home" ? "local" : "visitante") : ""
+  const editingJerseyPlayer = jerseyEditor
+    ? (jerseyEditor.side === "home" ? homePlayers : awayPlayers).find((player) => player.id === jerseyEditor.playerId)
+    : null
+  const conflictSide = jerseyConflictDialog?.side
+  const conflictRoster = conflictSide === "home" ? dbHomePlayers : conflictSide === "away" ? dbAwayPlayers : []
+  const proposedJerseys: Record<string, number> = {}
+  for (const [id, value] of Object.entries(jerseyConflictDialog?.edits ?? {})) {
+    const number = Number(value.trim())
+    if (value.trim() && Number.isInteger(number) && number >= 0 && number <= 999) proposedJerseys[id] = number
+  }
+  const currentJerseyConflicts = conflictSide ? getLiveJerseyConflicts(conflictSide, proposedJerseys) : []
+  const editableJerseyIds = [...new Set([
+    ...currentJerseyConflicts.flatMap((group) => group.playerIds),
+    ...Object.keys(jerseyConflictDialog?.edits ?? {}),
+  ])]
+  const effectiveSyncStatus: SyncStatus = pendingJerseyChanges.length || pendingEventIds.length ? "pending" : syncStatus
 
   return (
     <div className="min-h-screen bg-background flex flex-col overflow-hidden">
@@ -3189,6 +3539,17 @@ export default function PlanillaPage() {
           )}
         </div>
       )}
+      {pendingJerseyChanges.length > 0 && (
+        <div role="status" className="bg-amber-100 px-3 py-2 text-center text-xs text-amber-900">
+          {pendingJerseyChanges.length} {pendingJerseyChanges.length === 1 ? "dorsal pendiente" : "dorsales pendientes"} de confirmar.
+          Podés seguir llevando el partido; no finalices, cierres ni recargues este dispositivo hasta sincronizar.
+          <Button size="sm" variant="outline" className="ml-2" disabled={!isOnline || jerseySyncing}
+            onClick={() => void syncPendingJerseys(true)}>
+            {jerseySyncing ? "Sincronizando..." : "Reintentar dorsales"}
+          </Button>
+          {jerseySyncError && <span role="alert" className="block">{jerseySyncError}</span>}
+        </div>
+      )}
       {storageError && (
         <div role="alert" className="bg-destructive px-3 py-2 text-center text-xs text-destructive-foreground">
           {storageError}
@@ -3203,24 +3564,24 @@ export default function PlanillaPage() {
             <div className="hidden sm:flex flex-col items-start gap-0.5">
               <div
                 className={`flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                  syncStatus === "synced"
+                  effectiveSyncStatus === "synced"
                     ? "bg-[var(--color-success)]/10 text-[var(--color-success)]"
-                    : syncStatus === "pending"
+                    : effectiveSyncStatus === "pending"
                       ? "bg-[var(--color-warning)]/10 text-[var(--color-warning)]"
-                      : syncStatus === "syncing"
+                      : effectiveSyncStatus === "syncing"
                         ? "bg-primary/10 text-primary"
                         : "bg-destructive/10 text-destructive"
                 }`}
               >
-                {syncStatus === "synced" && <CheckCircle className="h-3 w-3" />}
-                {syncStatus === "pending" && <AlertTriangle className="h-3 w-3" />}
-                {syncStatus === "syncing" && <Loader2 className="h-3 w-3 animate-spin" />}
+                {effectiveSyncStatus === "synced" && <CheckCircle className="h-3 w-3" />}
+                {effectiveSyncStatus === "pending" && <AlertTriangle className="h-3 w-3" />}
+                {effectiveSyncStatus === "syncing" && <Loader2 className="h-3 w-3 animate-spin" />}
                 <span className="leading-none">
-                  {syncStatus === "synced"
+                  {effectiveSyncStatus === "synced"
                     ? "Sincronizado"
-                    : syncStatus === "pending"
-                      ? "Pendiente"
-                      : syncStatus === "syncing"
+                    : effectiveSyncStatus === "pending"
+                      ? pendingJerseyChanges.length ? "Dorsal pendiente" : "Pendiente"
+                      : effectiveSyncStatus === "syncing"
                         ? "Sincronizando"
                         : "Error"}
                 </span>
@@ -3262,6 +3623,7 @@ export default function PlanillaPage() {
                       // Si vamos a pasar de detenido a corriendo, registramos hora de inicio.
                       if (!isRunning) {
                         await ensureMatchStartedAt()
+                        setPeriodMarkers((prev) => recordPeriodMarker(prev, period, "start", new Date().toISOString()))
                       }
 
                       setIsRunning((prev) => !prev)
@@ -3348,7 +3710,7 @@ export default function PlanillaPage() {
         </div>
 
         <div className="border-t px-2 py-2">
-          <Tabs value={mainTab} onValueChange={(v) => setMainTab(v as any)}>
+          <Tabs value={mainTab} onValueChange={changeMainTab}>
             <TabsList className="flex w-full justify-start gap-1 overflow-x-auto whitespace-nowrap">
               <TabsTrigger className="shrink-0" value="cancha">
                 Cancha
@@ -3357,7 +3719,7 @@ export default function PlanillaPage() {
                 Historial
               </TabsTrigger>
               <TabsTrigger className="shrink-0" value="otros">
-                Otros
+                Dorsales
               </TabsTrigger>
               <TabsTrigger className="shrink-0" value="configuracion">
                 Configuración
@@ -3371,7 +3733,7 @@ export default function PlanillaPage() {
       </header>
 
       <div className="flex-1 overflow-hidden">
-        <Tabs value={mainTab} onValueChange={(v) => setMainTab(v as any)} className="h-full">
+        <Tabs value={mainTab} onValueChange={changeMainTab} className="h-full">
           <TabsContent value="cancha" className="m-0 h-full pb-16 md:pb-4">
             <div className="h-full grid grid-cols-1 gap-2 p-3 landscape:grid-cols-12 md:grid-cols-12">
               {/* Panel izquierdo (depende de flipSides) */}
@@ -3643,15 +4005,42 @@ export default function PlanillaPage() {
           <TabsContent value="historial" className="m-0 h-full overflow-auto p-3">
             <div className="rounded-lg border bg-card">
               <div className="border-b px-3 py-2 text-sm font-semibold">Historial</div>
+              <div className="px-3 pt-3">
+                <label htmlFor="history-player-filter" className="mb-1 block text-xs font-medium">
+                  Buscar por nombre o apellido
+                </label>
+                <Input
+                  id="history-player-filter"
+                  type="search"
+                  value={historySearch}
+                  onChange={(event) => setHistorySearch(event.target.value)}
+                  placeholder="Nombre o apellido del jugador"
+                  className="h-11"
+                />
+              </div>
               <div className="p-3">
-                {localEvents.length === 0 ? (
-                  <div className="text-sm text-muted-foreground">Todavía no hay eventos registrados.</div>
+                {historyEntries.length === 0 ? (
+                  <div className="text-sm text-muted-foreground">
+                    {historySearch.trim() ? "No hay jugadas para ese nombre o apellido." : "Todavía no hay eventos registrados."}
+                  </div>
                 ) : (
                   <div className="space-y-2">
-                    {localEvents
+                    {historyEntries
                       .slice()
                       .reverse()
-                      .map((e) => {
+                      .map((entry) => {
+                        if (entry.kind === "marker") {
+                          const marker = entry.marker
+                          return (
+                            <div
+                              key={`period-${marker.period}-${marker.kind}`}
+                              className={`rounded-md px-3 py-2 text-center text-white ${marker.kind === "start" ? "bg-emerald-700" : "bg-slate-600"}`}
+                            >
+                              <div className="text-sm font-semibold tracking-wide">{periodMarkerTitle(marker)}</div>
+                            </div>
+                          )
+                        }
+                        const e = entry.event
                         const player = [...homePlayers, ...awayPlayers].find((p) => p.id === e.playerId)
                         const isHome = e.teamId === homeTeam.id
                         const teamName = isHome ? homeTeam.name : awayTeam.name
@@ -3684,8 +4073,8 @@ export default function PlanillaPage() {
                             ? [...homePlayers, ...awayPlayers].find((p) => p.id === pairedOut.playerId)
                             : undefined
 
-                          const inJersey = inPlayer?.jerseyNumber ? `#${inPlayer.jerseyNumber} ` : ""
-                          const outJersey = outPlayer?.jerseyNumber ? `#${outPlayer.jerseyNumber} ` : ""
+                          const inJersey = inPlayer?.jerseyNumber != null ? `#${inPlayer.jerseyNumber} ` : ""
+                          const outJersey = outPlayer?.jerseyNumber != null ? `#${outPlayer.jerseyNumber} ` : ""
 
                           const inName = inPlayer
                             ? `${inPlayer.lastName.toUpperCase()}, ${inPlayer.firstName}`
@@ -3701,12 +4090,7 @@ export default function PlanillaPage() {
                               {/* Sustitución entra (última acción) */}
                               <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
                                 <div className="flex items-start gap-2 min-w-0">
-                                  <div
-                                    className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                    style={{ backgroundColor: teamColor }}
-                                  >
-                                    ⇄
-                                  </div>
+                                  <HistoryEventBadge type="substitution_in" color={teamColor} />
                                   <div className="min-w-0">
                                     <div className="text-sm font-semibold truncate">Sustitución entra</div>
                                     <div className="text-xs text-muted-foreground truncate">
@@ -3720,12 +4104,7 @@ export default function PlanillaPage() {
                               {/* Sustitución sale (acción inmediatamente anterior) */}
                               <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
                                 <div className="flex items-start gap-2 min-w-0">
-                                  <div
-                                    className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                    style={{ backgroundColor: teamColor }}
-                                  >
-                                    ⇄
-                                  </div>
+                                  <HistoryEventBadge type="substitution_out" color={teamColor} />
                                   <div className="min-w-0">
                                     <div className="text-sm font-semibold truncate">Sustitución sale</div>
                                     <div className="text-xs text-muted-foreground truncate">
@@ -3763,7 +4142,7 @@ export default function PlanillaPage() {
                               title = e.made ? "Libre anotado" : "Libre fallado"
                               break
                             case "rebound":
-                              title = `Rebote ${e.reboundType === "offensive" ? "O" : "D"}`
+                              title = `Rebote ${e.reboundType === "offensive" ? "ofensivo" : "defensivo"}`
                               break
                             case "foul":
                               switch (e.foulType) {
@@ -3787,7 +4166,7 @@ export default function PlanillaPage() {
                               title = "Asistencia"
                               break
                             case "turnover":
-                              title = "Pérdida"
+                              title = "Pérdida de balón"
                               break
                             case "steal":
                               title = "Recuperación"
@@ -3809,7 +4188,7 @@ export default function PlanillaPage() {
                             : undefined
 
                         const victimLabel = victimPlayer
-                          ? `${victimPlayer.jerseyNumber ? `#${victimPlayer.jerseyNumber} ` : ""}${victimPlayer.lastName.toUpperCase()}, ${victimPlayer.firstName}`
+                          ? `${victimPlayer.jerseyNumber != null ? `#${victimPlayer.jerseyNumber} ` : ""}${victimPlayer.lastName.toUpperCase()}, ${victimPlayer.firstName}`
                           : null
 
                         // Para faltas con víctima, renderizamos dos filas: recibida (última acción) y cometida.
@@ -3823,12 +4202,7 @@ export default function PlanillaPage() {
                                 className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                               >
                                 <div className="flex items-start gap-2 min-w-0">
-                                  <div
-                                    className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                    style={{ backgroundColor: isHome ? awayColor : homeColor }}
-                                  >
-                                    F
-                                  </div>
+                                  <HistoryEventBadge type="foul_received" color={isHome ? awayColor : homeColor} />
                                   <div className="min-w-0">
                                     <div className="text-sm font-semibold truncate">Falta recibida</div>
                                     <div className="text-xs text-muted-foreground truncate">
@@ -3843,12 +4217,7 @@ export default function PlanillaPage() {
                                 className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                               >
                                 <div className="flex items-start gap-2 min-w-0">
-                                  <div
-                                    className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                    style={{ backgroundColor: isHome ? homeColor : awayColor }}
-                                  >
-                                    F
-                                  </div>
+                                  <HistoryEventBadge type="foul" color={isHome ? homeColor : awayColor} />
                                   <div className="min-w-0">
                                     <div className="text-sm font-semibold truncate">{title}</div>
                                     <div className="text-xs text-muted-foreground truncate">
@@ -3876,12 +4245,7 @@ export default function PlanillaPage() {
                                 className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                               >
                                 <div className="flex items-start gap-2 min-w-0">
-                                  <div
-                                    className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                    style={{ backgroundColor: isHome ? awayColor : homeColor }}
-                                  >
-                                    T
-                                  </div>
+                                  <HistoryEventBadge type="block_received" color={isHome ? awayColor : homeColor} />
                                   <div className="min-w-0">
                                     <div className="text-sm font-semibold truncate">Tapa recibida</div>
                                     <div className="text-xs text-muted-foreground truncate">
@@ -3896,12 +4260,7 @@ export default function PlanillaPage() {
                                 className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                               >
                                 <div className="flex items-start gap-2 min-w-0">
-                                  <div
-                                    className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                    style={{ backgroundColor: isHome ? homeColor : awayColor }}
-                                  >
-                                    T
-                                  </div>
+                                  <HistoryEventBadge type="block" color={isHome ? homeColor : awayColor} />
                                   <div className="min-w-0">
                                     <div className="text-sm font-semibold truncate">Tapa</div>
                                     <div className="text-xs text-muted-foreground truncate">
@@ -3922,26 +4281,11 @@ export default function PlanillaPage() {
                             className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
                           >
                             <div className="flex items-start gap-2 min-w-0">
-                              <div
-                                className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                style={{ backgroundColor: isHome ? homeColor : awayColor }}
-                              >
-                                {e.type === "shot" || e.type === "points"
-                                  ? "+"
-                                  : e.type === "free_throw"
-                                    ? "TL"
-                                    : e.type === "foul"
-                                      ? "F"
-                                      : e.type === "rebound"
-                                        ? "R"
-                                        : e.type === "steal"
-                                          ? "R"
-                                          : e.type === "block"
-                                            ? "T"
-                                            : e.type === "turnover"
-                                              ? "P"
-                                              : ""}
-                              </div>
+                              <HistoryEventBadge
+                                type={e.type}
+                                color={isHome ? homeColor : awayColor}
+                                made={e.made}
+                              />
                               <div className="min-w-0">
                                 <div className="text-sm font-semibold truncate">{title}</div>
                                 <div className="text-xs text-muted-foreground truncate">
@@ -3964,86 +4308,71 @@ export default function PlanillaPage() {
 
           <TabsContent value="otros" className="m-0 h-full overflow-auto p-3">
             <div className="grid gap-3 lg:grid-cols-2">
-              <div className="rounded-lg border bg-card">
-                <div className="border-b px-3 py-2 text-sm font-semibold">Partido</div>
-                <div className="p-3 space-y-2">
-                  <div className="text-xs text-muted-foreground space-y-1">
-                    {period <= 4 ? (
-                      <>
-                        <div>
-                          <span className="font-semibold">Tiempos muertos Local:</span>{" "}
-                          TM 1T {Math.min(teamTimeouts.home.firstHalf, 2)}/2 – 2T {Math.min(teamTimeouts.home.secondHalf, 3)}/3 – Tot {Math.min(teamTimeouts.home.firstHalf + teamTimeouts.home.secondHalf, 5)}/5
+              {!storeMatch && (
+                <div className="rounded-lg border bg-card p-2 sm:p-3 lg:col-span-2">
+                  <div className="text-sm font-semibold">Dorsales del partido</div>
+                  <p className="text-xs text-muted-foreground">Tocá un dorsal para cambiarlo.</p>
+                  {!isOnline && <p className="mt-1 text-xs text-muted-foreground">Sin conexión, los cambios quedan pendientes en este dispositivo. Podés seguir registrando jugadas.</p>}
+                  <div className="mt-2 grid gap-3 md:grid-cols-2 md:gap-4">
+                    {([
+                      { side: "home" as const, team: homeTeam, roster: homePlayers },
+                      { side: "away" as const, team: awayTeam, roster: awayPlayers },
+                    ]).map(({ side, team, roster }) => (
+                      <div key={side} className="min-w-0">
+                        <div className="flex items-center justify-between gap-2 border-b pb-1 text-sm font-semibold">
+                          <span className="truncate">{team.name}</span>
+                          <span className="shrink-0 text-xs font-normal tabular-nums text-muted-foreground">{roster.length} jugadores</span>
                         </div>
-                        <div>
-                          <span className="font-semibold">Tiempos muertos Visitante:</span>{" "}
-                          TM 1T {Math.min(teamTimeouts.away.firstHalf, 2)}/2 – 2T {Math.min(teamTimeouts.away.secondHalf, 3)}/3 – Tot {Math.min(teamTimeouts.away.firstHalf + teamTimeouts.away.secondHalf, 5)}/5
+                        {getLiveJerseyConflicts(side).length > 0 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="mt-2 min-h-11 text-xs text-amber-900"
+                            disabled={match.status !== "en_juego" || jerseySyncing}
+                            aria-label={`Resolver dorsales repetidos de ${team.name}`}
+                            onClick={() => setJerseyConflictDialog({ side, edits: {}, error: null })}
+                          >
+                            Resolver dorsales repetidos
+                          </Button>
+                        )}
+                        <div className="grid gap-x-2 min-[360px]:grid-cols-2 md:max-h-[calc(100dvh-13rem)] md:overflow-y-auto">
+                          {roster.map((player) => {
+                            const pending = pendingJerseyChanges.some((entry) => entry.playerId === player.id)
+                            return (
+                              <div key={player.id} className="flex min-h-12 min-w-0 items-center gap-1.5 border-b">
+                                <Button
+                                  type="button"
+                                  size="icon"
+                                  variant="outline"
+                                  className={`size-11 shrink-0 flex-col gap-0 text-xs font-semibold tabular-nums ${pending ? "border-amber-500 bg-amber-50 text-amber-900" : ""}`}
+                                  disabled={match.status !== "en_juego" || jerseySyncing}
+                                  aria-label={`Cambiar dorsal ${player.jerseyNumber} de ${player.firstName} ${player.lastName}${pending ? ", pendiente de sincronizar" : ""}`}
+                                  onClick={() => {
+                                    if (getLiveJerseyConflicts(side).length) {
+                                      setJerseyConflictDialog({ side, edits: {}, error: null })
+                                      return
+                                    }
+                                    setJerseyEditor({ side, playerId: player.id })
+                                    setJerseyInput(String(player.jerseyNumber))
+                                    setJerseyError(null)
+                                  }}
+                                >
+                                  <span>#{player.jerseyNumber}</span>
+                                  {pending && <span className="text-[10px] leading-none">pend.</span>}
+                                </Button>
+                                <span className="min-w-0 line-clamp-2 break-words text-xs leading-tight" title={`${player.firstName} ${player.lastName}`}>
+                                  {player.firstName} {player.lastName}
+                                </span>
+                              </div>
+                            )
+                          })}
                         </div>
-                      </>
-                    ) : (
-                      <>
-                        <div>
-                          <span className="font-semibold">Tiempos muertos Local – Prórroga {period - 4}:</span>{" "}
-                          {Math.min(teamTimeouts.home.overtime, 1)}/1
-                        </div>
-                        <div>
-                          <span className="font-semibold">Tiempos muertos Visitante – Prórroga {period - 4}:</span>{" "}
-                          {Math.min(teamTimeouts.away.overtime, 1)}/1
-                        </div>
-                      </>
-                    )}
+                      </div>
+                    ))}
                   </div>
-                  <Button
-                    className="w-full"
-                    variant="outline"
-                    onClick={() => {
-                      setIsRunning(false)
-                      setShowAdvanceDialog(true)
-                    }}
-                  >
-                    {period <= 4 ? "Cerrar Cuarto" : "Cerrar Prórroga"}
-                  </Button>
-                  <Button
-                    className="w-full"
-                    variant="outline"
-                    onClick={() => requestTimeout("home")}
-                    disabled={
-                      match.status !== "en_juego" ||
-                      !!pendingReboundTeamId ||
-                      !!pendingAssistTeamId ||
-                      !!pendingFreeThrow ||
-                      !!pendingPersonalFoul ||
-                      !!pendingBlock ||
-                      !!pendingTurnover
-                    }
-                  >
-                    Tiempo muerto Local
-                  </Button>
-                  <Button
-                    className="w-full"
-                    variant="outline"
-                    onClick={() => requestTimeout("away")}
-                    disabled={
-                      match.status !== "en_juego" ||
-                      !!pendingReboundTeamId ||
-                      !!pendingAssistTeamId ||
-                      !!pendingFreeThrow ||
-                      !!pendingPersonalFoul ||
-                      !!pendingBlock ||
-                      !!pendingTurnover
-                    }
-                  >
-                    Tiempo muerto Visitante
-                  </Button>
-                  <Button
-                    className="w-full"
-                    variant={match.status === "en_juego" ? "destructive" : "secondary"}
-                    disabled={match.status !== "en_juego"}
-                    onClick={() => (match.status === "en_juego" ? setShowEndDialog(true) : null)}
-                  >
-                    {match.status === "en_juego" ? "Finalizar Partido" : "Esperando que el árbitro inicie"}
-                  </Button>
                 </div>
-              </div>
+              )}
             </div>
           </TabsContent>
 
@@ -4668,6 +4997,121 @@ export default function PlanillaPage() {
         </Tabs>
       </div>
 
+      <Dialog open={!!jerseyEditor} onOpenChange={(open) => {
+        if (!open && !jerseySyncing) {
+          setJerseyEditor(null)
+          setJerseyError(null)
+        }
+      }}>
+        <DialogContent className="max-w-sm">
+          <form noValidate onSubmit={(event) => { event.preventDefault(); void saveLiveJersey() }} className="space-y-4">
+            <DialogHeader>
+              <DialogTitle>Cambiar dorsal</DialogTitle>
+            </DialogHeader>
+            <p className="text-sm">{editingJerseyPlayer?.firstName} {editingJerseyPlayer?.lastName}</p>
+            <div className="space-y-2">
+              <label htmlFor="live-jersey-number" className="text-sm font-medium">Nuevo dorsal</label>
+              <Input
+                id="live-jersey-number"
+                type="number"
+                inputMode="numeric"
+                min={0}
+                max={999}
+                step={1}
+                value={jerseyInput}
+                className="h-11"
+                disabled={jerseySyncing}
+                aria-invalid={!!jerseyError}
+                aria-describedby={jerseyError ? "live-jersey-error" : undefined}
+                onChange={(event) => { setJerseyInput(event.target.value); setJerseyError(null) }}
+                onBlur={() => {
+                  const number = Number(jerseyInput.trim())
+                  if (jerseyInput.trim() && (!Number.isInteger(number) || number < 0 || number > 999)) {
+                    setJerseyError("Ingresá un dorsal entero entre 0 y 999.")
+                  }
+                }}
+              />
+            </div>
+            {!isOnline && <p className="text-sm text-muted-foreground">El cambio quedará pendiente aquí. Las jugadas y el reloj siguen funcionando.</p>}
+            {jerseyError && <p id="live-jersey-error" role="alert" className="text-sm text-destructive">{jerseyError}</p>}
+            <DialogFooter>
+              <Button type="button" variant="outline" className="min-h-11" disabled={jerseySyncing} onClick={() => setJerseyEditor(null)}>
+                Cancelar
+              </Button>
+              <Button type="submit" className="min-h-11" disabled={jerseySyncing}>
+                {isOnline ? "Aplicar dorsal" : "Guardar pendiente"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!jerseyConflictDialog} onOpenChange={(open) => {
+        if (!open && !jerseySyncing) setJerseyConflictDialog(null)
+      }}>
+        <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-md">
+          <form noValidate onSubmit={(event) => { event.preventDefault(); saveConflictJerseys() }} className="space-y-3">
+            <DialogHeader>
+              <DialogTitle>Dorsales repetidos - {conflictSide === "home" ? homeTeam.name : awayTeam.name}</DialogTitle>
+            </DialogHeader>
+            <p className="text-sm text-muted-foreground">
+              Corregí los números indicados. Si uno nuevo ya está ocupado, aparecerá también su jugador.
+            </p>
+            <div aria-live="polite" className="space-y-2">
+              {currentJerseyConflicts.map((group) => (
+                <p key={group.number} className="rounded-md bg-amber-100 px-3 py-2 text-sm text-amber-950">
+                  Dorsal {group.number}: {group.playerIds.map((id) => {
+                    const player = conflictRoster.find((candidate) => candidate.id === id)
+                    return player ? `${player.firstName} ${player.lastName}` : id
+                  }).join(", ")}
+                </p>
+              ))}
+            </div>
+            <div className="space-y-2">
+              {editableJerseyIds.map((id) => {
+                const player = conflictRoster.find((candidate) => candidate.id === id)
+                if (!player) return null
+                const selectedIds = prePlanillaData?.[conflictSide!]?.selectedPlayerIds ??
+                  (conflictSide === "home" ? homePlayers : awayPlayers).map((candidate) => candidate.id)
+                return (
+                  <div key={id} className="flex min-h-11 items-center gap-2">
+                    <label htmlFor={`live-conflict-${id}`} className="min-w-0 flex-1 text-sm">
+                      <span className="block truncate">{player.firstName} {player.lastName}</span>
+                      {!selectedIds.includes(id) && <span className="text-xs text-muted-foreground">Fuera del acta</span>}
+                    </label>
+                    <Input
+                      id={`live-conflict-${id}`}
+                      className="h-11 w-20 shrink-0 text-center tabular-nums"
+                      type="number"
+                      inputMode="numeric"
+                      min={0}
+                      max={999}
+                      step={1}
+                      disabled={jerseySyncing}
+                      value={jerseyConflictDialog?.edits[id] ??
+                        String(prePlanillaData?.[conflictSide!]?.jerseyByPlayerId?.[id] ?? player.jerseyNumber)}
+                      onChange={(event) => setJerseyConflictDialog((prev) => prev && {
+                        ...prev, edits: { ...prev.edits, [id]: event.target.value }, error: null,
+                      })}
+                    />
+                  </div>
+                )
+              })}
+            </div>
+            {!isOnline && <p className="text-sm text-muted-foreground">Sin conexión, quedarán pendientes. Podés seguir llevando el partido.</p>}
+            {jerseyConflictDialog?.error && <p role="alert" className="text-sm text-destructive">{jerseyConflictDialog.error}</p>}
+            <DialogFooter>
+              <Button type="button" variant="outline" className="min-h-11" disabled={jerseySyncing} onClick={() => setJerseyConflictDialog(null)}>
+                Cancelar
+              </Button>
+              <Button type="submit" className="min-h-11" disabled={jerseySyncing || match.status !== "en_juego"}>
+                {isOnline ? "Aplicar dorsales" : "Guardar pendientes"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
       {/* Diálogo de Tiempo Muerto */}
       <AlertDialog open={timeoutDialogTeamSide !== null} onOpenChange={(open) => {
         if (!open) setTimeoutDialogTeamSide(null)
@@ -4808,6 +5252,7 @@ export default function PlanillaPage() {
             <AlertDialogAction
               onClick={() => {
                 const nextPeriod = period + 1
+                setPeriodMarkers((prev) => recordPeriodMarker(prev, period, "end", new Date().toISOString()))
                 setPeriod(nextPeriod)
                 setGameTime(getPeriodDurationSeconds(nextPeriod))
                 setShowAdvanceDialog(false)
@@ -4861,7 +5306,7 @@ export default function PlanillaPage() {
                 <SelectContent>
                   {opponentFoulsForFreeThrows.map((foul) => {
                     const player = [...homePlayers, ...awayPlayers].find((p) => p.id === foul.playerId)
-                    const jersey = player?.jerseyNumber ? `#${player.jerseyNumber} ` : ""
+                    const jersey = player?.jerseyNumber != null ? `#${player.jerseyNumber} ` : ""
                     const name = player ? `${player.firstName} ${player.lastName}` : "Jugador desconocido"
                     const base = `${jersey}${name} ${foul.gameTime ?? ""}`
                     const foulTypeLabel =
