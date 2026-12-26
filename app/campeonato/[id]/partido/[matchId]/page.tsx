@@ -1,6 +1,6 @@
 "use client"
 
-import { Fragment, use, useEffect, useMemo, useState } from "react"
+import { use, useEffect, useMemo, useState } from "react"
 import { useRouter } from "next/navigation"
 import Link from "next/link"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
@@ -9,6 +9,8 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Activity, ArrowLeft, Clock, Trophy } from "lucide-react"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
+import { PublicMatchHistory, type PublicMatchEvent } from "@/components/public-match-history"
+import { mergePeriodMarkers, type PeriodMarker } from "@/lib/planilla-period-markers"
 
 interface MatchDetailPageProps {
   params: Promise<{ id: string; matchId: string }>
@@ -35,28 +37,6 @@ type UiMatchDetail = {
   awayTeamLogoUrl?: string | null
   homeTeamPrimaryColor?: string | null
   awayTeamPrimaryColor?: string | null
-}
-
-type UiEvent = {
-  id: string
-  type: string
-  period: number
-  gameTime: string
-  timestamp: string
-  playerId?: string
-  victimPlayerId?: string
-  teamId?: string
-  teamName?: string
-  playerName?: string
-  points?: number | null
-  shotType?: number | null
-  made?: boolean | null
-  teamColor?: string | null
-  jerseyNumber?: number | null
-  foulType?: string | null
-  reboundType?: string | null
-  victimPlayerName?: string | null
-  victimJerseyNumber?: number | null
 }
 
 type UiPlayerStat = {
@@ -105,38 +85,52 @@ type MatchRow = {
   live_away_score: number | null
   live_period: number | null
   live_game_time: number | null
+  live_state: { periodMarkers?: unknown } | null
 }
 
-function formatEventTitle(ev: UiEvent): string {
-  switch (ev.type) {
-    case "points":
-      return ev.points ? `+${ev.points}` : "Puntos"
-    case "shot":
-      if (ev.shotType === 2) return ev.made ? "Doble anotado" : "Doble fallado"
-      if (ev.shotType === 3) return ev.made ? "Triple anotado" : "Triple fallado"
-      return ev.made ? "Lanzamiento anotado" : "Lanzamiento fallado"
-    case "free_throw":
-      return ev.made ? "Libre anotado" : "Libre fallado"
-    case "rebound":
-      return "Rebote"
-    case "assist":
-      return "Asistencia"
-    case "turnover":
-      return "Pérdida"
-    case "steal":
-      return "Recuperación"
-    case "block":
-      return "Tapa"
-    case "foul":
-      return "Falta"
-    case "timeout":
-      return "Tiempo muerto"
-    case "substitution_in":
-    case "substitution_out":
-      return "Sustitución"
-    default:
-      return "Acción"
+const eventColumns =
+  "id, team_id, player_id, actor_code, victim_player_id, type, period, game_time, occurred_at, points, shot_type, made, foul_type, rebound_type, team:teams!match_events_team_id_fkey(name, primary_color), player:players!match_events_player_id_fkey(first_name, last_name, jersey_number), victim_player:players!match_events_victim_player_id_fkey(first_name, last_name, jersey_number)"
+
+async function loadPublicEvents(
+  supabase: ReturnType<typeof createSupabaseBrowserClient>,
+  matchId: string,
+): Promise<PublicMatchEvent[] | null> {
+  const rows: any[] = []
+  const pageSize = 500
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase.from("match_events")
+      .select(eventColumns)
+      .eq("match_id", matchId)
+      .order("occurred_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1)
+    if (error) return null
+    rows.push(...(data ?? []))
+    if ((data ?? []).length < pageSize) break
   }
+  return rows.map((e: any) => ({
+    id: e.id,
+    type: e.type,
+    period: e.period,
+    gameTime: e.game_time,
+    timestamp: e.occurred_at,
+    playerId: e.actor_code ?? e.player_id ?? undefined,
+    victimPlayerId: e.victim_player_id ?? undefined,
+    teamId: e.team_id ?? undefined,
+    teamName: e.team?.name ?? undefined,
+    playerName: e.player?.first_name && e.player?.last_name
+      ? `${e.player.last_name}, ${e.player.first_name}` : undefined,
+    points: e.points ?? null,
+    shotType: e.shot_type ?? null,
+    made: e.made ?? null,
+    foulType: e.foul_type ?? null,
+    reboundType: e.rebound_type ?? null,
+    teamColor: e.team?.primary_color ?? null,
+    jerseyNumber: e.player?.jersey_number ?? null,
+    victimPlayerName: e.victim_player?.first_name && e.victim_player?.last_name
+      ? `${e.victim_player.last_name}, ${e.victim_player.first_name}` : null,
+    victimJerseyNumber: e.victim_player?.jersey_number ?? null,
+  }))
 }
 
 export default function MatchDetailPage({ params }: MatchDetailPageProps) {
@@ -147,7 +141,8 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [match, setMatch] = useState<UiMatchDetail | null>(null)
-  const [events, setEvents] = useState<UiEvent[]>([])
+  const [events, setEvents] = useState<PublicMatchEvent[]>([])
+  const [periodMarkers, setPeriodMarkers] = useState<PeriodMarker[]>([])
   const [homePlayers, setHomePlayers] = useState<UiPlayer[]>([])
   const [awayPlayers, setAwayPlayers] = useState<UiPlayer[]>([])
   const [storedStats, setStoredStats] = useState<UiPlayerStat[] | null>(null)
@@ -160,14 +155,13 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
     return []
   }, [match, storedStats])
 
-  // Eventos deduplicados para evitar mostrar acciones repetidas en el historial.
-  const dedupedEvents = useMemo<UiEvent[]>(() => {
+  // Cada jugada tiene su propio ID: dos libres al mismo segundo siguen siendo dos jugadas.
+  const dedupedEvents = useMemo<PublicMatchEvent[]>(() => {
     const seen = new Set<string>()
-    const result: UiEvent[] = []
+    const result: PublicMatchEvent[] = []
     for (const ev of events) {
-      const key = `${ev.type}|${ev.teamId ?? ""}|${ev.playerId ?? ""}|${ev.victimPlayerId ?? ""}|${ev.period}|${ev.gameTime}|${ev.points ?? ""}|${ev.shotType ?? ""}|${String(ev.made ?? "")}`
-      if (seen.has(key)) continue
-      seen.add(key)
+      if (seen.has(ev.id)) continue
+      seen.add(ev.id)
       result.push(ev)
     }
     return result
@@ -234,7 +228,7 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
       const { data, error: mError } = await supabase
         .from("matches")
         .select(
-          "id, tournament_id, round, status, scheduled_at, home_score, away_score, home_team_id, away_team_id, live_home_score, live_away_score, live_period, live_game_time",
+          "id, tournament_id, round, status, scheduled_at, home_score, away_score, home_team_id, away_team_id, live_home_score, live_away_score, live_period, live_game_time, live_state",
         )
         .eq("id", matchId)
         .maybeSingle()
@@ -246,6 +240,7 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
         setLoading(false)
         return
       }
+      setPeriodMarkers(mergePeriodMarkers(mRow.live_state?.periodMarkers))
 
       const teamIds = [mRow.home_team_id, mRow.away_team_id].filter(Boolean) as string[]
       let homeTeamName = "Local"
@@ -395,53 +390,8 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
         awayTeamPrimaryColor,
       })
 
-      // Leer eventos del partido
-      const { data: evRows, error: evError } = await supabase
-        .from("match_events")
-        .select(
-          "id, team_id, player_id, victim_player_id, type, period, game_time, occurred_at, points, shot_type, made, team:teams!match_events_team_id_fkey(name, primary_color), player:players!match_events_player_id_fkey(first_name, last_name, jersey_number), victim_player:players!match_events_victim_player_id_fkey(first_name, last_name, jersey_number)",
-        )
-        .eq("match_id", matchId)
-        .order("occurred_at", { ascending: false })
-
-      let uiEvents: UiEvent[] = []
-
-      if (!evError) {
-        console.log("[match-events] fetched", {
-          matchId,
-          count: evRows?.length ?? 0,
-          sample: (evRows ?? []).slice(0, 3),
-        })
-
-        uiEvents = (evRows ?? []).map((e: any) => ({
-          id: e.id,
-          type: e.type as string,
-          period: e.period,
-          gameTime: e.game_time as string,
-          timestamp: (e.occurred_at as string) ?? new Date().toISOString(),
-          playerId: e.player_id as string | undefined,
-          victimPlayerId: e.victim_player_id as string | undefined,
-          teamId: e.team_id as string | undefined,
-          teamName: e.team?.name as string | undefined,
-          playerName:
-            e.player?.first_name && e.player?.last_name
-              ? `${e.player.last_name}, ${e.player.first_name}`
-              : undefined,
-          points: e.points ?? null,
-          shotType: e.shot_type ?? null,
-          made: typeof e.made === "boolean" ? e.made : null,
-          teamColor: e.team?.primary_color ?? null,
-          jerseyNumber: e.player?.jersey_number ?? null,
-          victimPlayerName:
-            e.victim_player?.first_name && e.victim_player?.last_name
-              ? `${e.victim_player.last_name}, ${e.victim_player.first_name}`
-              : null,
-          victimJerseyNumber: e.victim_player?.jersey_number ?? null,
-        }))
-      }
-
-      setEvents(uiEvents)
-
+      const uiEvents = await loadPublicEvents(supabase, matchId)
+      setEvents(uiEvents ?? [])
       setLoading(false)
     }
 
@@ -453,50 +403,8 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
     if (!matchId) return
 
     const reloadEvents = async () => {
-      const { data: evRows, error: evError } = await supabase
-        .from("match_events")
-        .select(
-          "id, team_id, player_id, victim_player_id, type, period, game_time, occurred_at, points, shot_type, made, team:teams!match_events_team_id_fkey(name, primary_color), player:players!match_events_player_id_fkey(first_name, last_name, jersey_number), victim_player:players!match_events_victim_player_id_fkey(first_name, last_name, jersey_number)",
-        )
-        .eq("match_id", matchId)
-        .order("occurred_at", { ascending: false })
-
-      if (evError) {
-        return
-      }
-
-      console.log("[match-events] realtime reload", {
-        matchId,
-        count: evRows?.length ?? 0,
-      })
-
-      const uiEvents: UiEvent[] = (evRows ?? []).map((e: any) => ({
-        id: e.id,
-        type: e.type as string,
-        period: e.period,
-        gameTime: e.game_time as string,
-        timestamp: (e.occurred_at as string) ?? new Date().toISOString(),
-        playerId: e.player_id as string | undefined,
-        victimPlayerId: e.victim_player_id as string | undefined,
-        teamId: e.team_id as string | undefined,
-        teamName: e.team?.name as string | undefined,
-        playerName:
-          e.player?.first_name && e.player?.last_name
-            ? `${e.player.last_name}, ${e.player.first_name}`
-            : undefined,
-        points: e.points ?? null,
-        shotType: e.shot_type ?? null,
-        made: typeof e.made === "boolean" ? e.made : null,
-        teamColor: e.team?.primary_color ?? null,
-        jerseyNumber: e.player?.jersey_number ?? null,
-        victimPlayerName:
-          e.victim_player?.first_name && e.victim_player?.last_name
-            ? `${e.victim_player.last_name}, ${e.victim_player.first_name}`
-            : null,
-        victimJerseyNumber: e.victim_player?.jersey_number ?? null,
-      }))
-
-      setEvents(uiEvents)
+      const uiEvents = await loadPublicEvents(supabase, matchId)
+      if (uiEvents) setEvents(uiEvents)
     }
 
     const channel = supabase
@@ -527,45 +435,8 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
     if (match?.status === "finalizado") return
 
     const interval = setInterval(async () => {
-      const { data: evRows, error: evError } = await supabase
-        .from("match_events")
-        .select(
-          "id, team_id, player_id, victim_player_id, type, period, game_time, occurred_at, points, shot_type, made, team:teams!match_events_team_id_fkey(name, primary_color), player:players!match_events_player_id_fkey(first_name, last_name, jersey_number), victim_player:players!match_events_victim_player_id_fkey(first_name, last_name, jersey_number)",
-        )
-        .eq("match_id", matchId)
-        .order("occurred_at", { ascending: false })
-
-      if (evError) {
-        return
-      }
-
-      const uiEvents: UiEvent[] = (evRows ?? []).map((e: any) => ({
-        id: e.id,
-        type: e.type as string,
-        period: e.period,
-        gameTime: e.game_time as string,
-        timestamp: (e.occurred_at as string) ?? new Date().toISOString(),
-        playerId: e.player_id as string | undefined,
-        victimPlayerId: e.victim_player_id as string | undefined,
-        teamId: e.team_id as string | undefined,
-        teamName: e.team?.name as string | undefined,
-        playerName:
-          e.player?.first_name && e.player?.last_name
-            ? `${e.player.last_name}, ${e.player.first_name}`
-            : undefined,
-        points: e.points ?? null,
-        shotType: e.shot_type ?? null,
-        made: typeof e.made === "boolean" ? e.made : null,
-        teamColor: e.team?.primary_color ?? null,
-        jerseyNumber: e.player?.jersey_number ?? null,
-        victimPlayerName:
-          e.victim_player?.first_name && e.victim_player?.last_name
-            ? `${e.victim_player.last_name}, ${e.victim_player.first_name}`
-            : null,
-        victimJerseyNumber: e.victim_player?.jersey_number ?? null,
-      }))
-
-      setEvents(uiEvents)
+      const uiEvents = await loadPublicEvents(supabase, matchId)
+      if (uiEvents) setEvents(uiEvents)
     }, 10000) // cada 10 segundos
 
     return () => clearInterval(interval)
@@ -589,6 +460,9 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
           const updated = payload.new as any
           const updatedId = updated.id as string | undefined
           if (!updatedId) return
+          if (updated.live_state?.periodMarkers) {
+            setPeriodMarkers((current) => mergePeriodMarkers(current, updated.live_state.periodMarkers))
+          }
 
           setMatch((current) => {
             if (!current || current.id !== updatedId) return current
@@ -909,256 +783,22 @@ export default function MatchDetailPage({ params }: MatchDetailPageProps) {
               <CardHeader>
                 <CardTitle>Historial del partido</CardTitle>
                 <CardDescription>
-                  Eventos ordenados por período y tiempo de juego.
+                  {periodMarkers.length
+                    ? "Jugadas y cambios de período en el orden de la planilla."
+                    : "Jugadas registradas por período y tiempo de juego."}
                 </CardDescription>
               </CardHeader>
-              <CardContent className="space-y-2">
-                {dedupedEvents.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">Todavía no hay eventos registrados.</p>
-                ) : (
-                  dedupedEvents.map((ev, index) => {
-                    const baseKey = `${ev.id}-${index}`
-
-                    // Color de equipo principal para el evento (igual que en la mesa: local vs visitante)
-                    const resolvedColor =
-                      ev.teamColor ??
-                      (match && ev.teamId
-                        ? ev.teamId === match.homeTeamId
-                          ? match.homeTeamPrimaryColor
-                          : ev.teamId === match.awayTeamId
-                            ? match.awayTeamPrimaryColor
-                            : undefined
-                        : undefined)
-
-                    const baseIcon =
-                      ev.type === "shot" || ev.type === "points"
-                        ? "+"
-                        : ev.type === "free_throw"
-                          ? "TL"
-                          : ev.type === "foul"
-                            ? "F"
-                            : ev.type === "rebound"
-                              ? "R"
-                              : ev.type === "steal"
-                                ? "R"
-                                : ev.type === "block"
-                                  ? "T"
-                                  : ev.type === "turnover"
-                                    ? "P"
-                                    : ""
-
-                    // Nunca mostramos substitution_out sueltos; las sustituciones se renderizan desde substitution_in
-                    if (ev.type === "substitution_out") {
-                      return null
-                    }
-
-                    // Sustituciones: usamos solo substitution_in y buscamos el out asociado por timestamp/gameTime.
-                    if (ev.type === "substitution_in") {
-                      const pairedOut = dedupedEvents.find(
-                        (e2) =>
-                          e2.type === "substitution_out" &&
-                          e2.period === ev.period &&
-                          e2.gameTime === ev.gameTime &&
-                          Math.abs(new Date(e2.timestamp).getTime() - new Date(ev.timestamp).getTime()) < 2000,
-                      )
-
-                      const outLabel = pairedOut?.playerName
-                        ? `${pairedOut.jerseyNumber ? `#${pairedOut.jerseyNumber} ` : ""}${pairedOut.playerName}`
-                        : "Jugador sale"
-
-                      const inLabel = ev.playerName
-                        ? `${ev.jerseyNumber ? `#${ev.jerseyNumber} ` : ""}${ev.playerName}`
-                        : "Jugador entra"
-
-                      return (
-                        <Fragment key={baseKey}>
-                          {/* Sustitución sale (acción anterior) */}
-                          <div className="flex items-center justify-between gap-3 border-b py-1.5">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <div
-                                className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                style={{ backgroundColor: resolvedColor ?? "#111827" }}
-                              >
-                                ⇄
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold truncate">Sustitución sale</p>
-                                <p className="text-xs text-muted-foreground truncate">
-                                  {ev.gameTime} · Período {ev.period}
-                                  {ev.teamName && ` · ${ev.teamName}`}
-                                  {` · ${outLabel}`}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Sustitución entra (última acción) */}
-                          <div className="flex items-center justify-between gap-3 border-b last:border-0 py-1.5">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <div
-                                className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                style={{ backgroundColor: resolvedColor ?? "#111827" }}
-                              >
-                                ⇄
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold truncate">Sustitución entra</p>
-                                <p className="text-xs text-muted-foreground truncate">
-                                  {ev.gameTime} · Período {ev.period}
-                                  {ev.teamName && ` · ${ev.teamName}`}
-                                  {` · ${inLabel}`}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-                        </Fragment>
-                      )
-                    }
-
-                    const hasVictim = !!ev.victimPlayerName
-
-                    // Faltas con víctima: dos filas (recibida + cometida)
-                    if (ev.type === "foul" && hasVictim) {
-                      const victimLabel = `${
-                        ev.victimJerseyNumber ? `#${ev.victimJerseyNumber} ` : ""
-                      }${ev.victimPlayerName}`
-
-                      return (
-                        <Fragment key={baseKey}>
-                          {/* Falta recibida */}
-                          <div className="flex items-center justify-between gap-3 border-b py-1.5">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <div
-                                className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                style={{ backgroundColor: resolvedColor ?? "#111827" }}
-                              >
-                                F
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold truncate">Falta recibida</p>
-                                <p className="text-xs text-muted-foreground truncate">
-                                  {ev.gameTime} · Período {ev.period}
-                                  {ev.teamName && ` · ${ev.teamName}`}
-                                  {` · ${victimLabel}`}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Falta cometida */}
-                          <div className="flex items-center justify-between gap-3 border-b last:border-0 py-1.5">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <div
-                                className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                style={{ backgroundColor: resolvedColor ?? "#111827" }}
-                              >
-                                F
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold truncate">
-                                  {formatEventTitle(ev)}
-                                </p>
-                                <p className="text-xs text-muted-foreground truncate">
-                                  {ev.gameTime} · Período {ev.period}
-                                  {ev.teamName && ` · ${ev.teamName}`}
-                                  {ev.playerName &&
-                                    ` · ${ev.jerseyNumber ? `#${ev.jerseyNumber} ` : ""}${ev.playerName}`}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-                        </Fragment>
-                      )
-                    }
-
-                    // Tapas con víctima: dos filas (tapa recibida + tapa)
-                    if (ev.type === "block" && hasVictim) {
-                      const victimLabel = `${
-                        ev.victimJerseyNumber ? `#${ev.victimJerseyNumber} ` : ""
-                      }${ev.victimPlayerName}`
-
-                      const victimColor =
-                        match && ev.teamName
-                          ? ev.teamName === match.homeTeamName
-                            ? match.awayTeamPrimaryColor
-                            : match.homeTeamPrimaryColor
-                          : resolvedColor
-
-                      return (
-                        <Fragment key={baseKey}>
-                          {/* Tapa recibida */}
-                          <div className="flex items-center justify-between gap-3 border-b py-1.5">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <div
-                                className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                style={{ backgroundColor: victimColor ?? "#111827" }}
-                              >
-                                T
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold truncate">Tapa recibida</p>
-                                <p className="text-xs text-muted-foreground truncate">
-                                  {ev.gameTime} · Período {ev.period}
-                                  {ev.teamName && ` · ${ev.teamName}`}
-                                  {` · ${victimLabel}`}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Tapa */}
-                          <div className="flex items-center justify-between gap-3 border-b last:border-0 py-1.5">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <div
-                                className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                                style={{ backgroundColor: resolvedColor ?? "#111827" }}
-                              >
-                                T
-                              </div>
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold truncate">Tapa</p>
-                                <p className="text-xs text-muted-foreground truncate">
-                                  {ev.gameTime} · Período {ev.period}
-                                  {ev.teamName && ` · ${ev.teamName}`}
-                                  {ev.playerName &&
-                                    ` · ${ev.jerseyNumber ? `#${ev.jerseyNumber} ` : ""}${ev.playerName}`}
-                                </p>
-                              </div>
-                            </div>
-                          </div>
-                        </Fragment>
-                      )
-                    }
-
-                    // Resto de eventos en una fila
-                    return (
-                      <div
-                        key={baseKey}
-                        className="flex items-center justify-between gap-3 border-b last:border-0 py-1.5"
-                      >
-                        <div className="flex items-start gap-2 min-w-0">
-                          <div
-                            className="mt-0.5 h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-semibold text-white"
-                            style={{ backgroundColor: resolvedColor ?? "#111827" }}
-                          >
-                            {baseIcon}
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold truncate">
-                              {formatEventTitle(ev)}
-                            </p>
-                            <p className="text-xs text-muted-foreground truncate">
-                              {ev.gameTime} · Período {ev.period}
-                              {ev.teamName && ` · ${ev.teamName}`}
-                              {ev.playerName &&
-                                ` · ${ev.jerseyNumber ? `#${ev.jerseyNumber} ` : ""}${ev.playerName}`}
-                            </p>
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })
-                )}
+              <CardContent>
+                <PublicMatchHistory
+                  events={dedupedEvents}
+                  markers={periodMarkers}
+                  homeTeamId={match?.homeTeamId}
+                  homeTeamName={match?.homeTeamName ?? "Local"}
+                  homeColor={match?.homeTeamPrimaryColor}
+                  awayTeamName={match?.awayTeamName ?? "Visitante"}
+                  awayColor={match?.awayTeamPrimaryColor}
+                  players={[...homePlayers, ...awayPlayers]}
+                />
               </CardContent>
             </Card>
           </TabsContent>

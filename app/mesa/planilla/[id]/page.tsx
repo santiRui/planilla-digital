@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from "react"
 import { useParams, useRouter, useSearchParams } from "next/navigation"
 import { Button } from "@/components/ui/button"
+import { HistoryEventBadge } from "@/components/history-event-badge"
 import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
@@ -13,7 +14,7 @@ import { mergePeriodMarkers, periodHistoryEntries, periodMarkerTitle, recordPeri
 import { parsePendingJerseys, queueJerseyChange, queueJerseyCorrections, withPendingJerseys, type PendingJerseyChange } from "@/lib/planilla-jersey-queue"
 import { jerseyConflicts } from "@/lib/preplanilla-jerseys"
 import { pendingEventBatches } from "@/lib/planilla-event-sync"
-import { coachEjectedByTechnicals, isStaffActorId } from "@/lib/mesa-foul-rules"
+import { coachEjectedByTechnicals, isStaffActorId, playerFoulStatus } from "@/lib/mesa-foul-rules"
 import {
   ArrowLeft,
   Undo2,
@@ -28,12 +29,6 @@ import {
   AlertTriangle,
   Check,
   X as XIcon,
-  Hand,
-  Shield,
-  Timer,
-  ArrowUpRight,
-  ArrowDownRight,
-  MoveRight,
 } from "lucide-react"
 import {
   AlertDialog,
@@ -52,100 +47,6 @@ import type { Player, MatchEvent } from "@/lib/types"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
 
 type SyncStatus = "synced" | "pending" | "syncing" | "error"
-
-type HistoryBadgeType = MatchEvent["type"] | "foul_received" | "block_received"
-
-function HistoryShotIcon({ scored, color }: { scored: boolean; color: string }) {
-  return (
-    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M42 6v34M21 20h21M23 22l3 15h11l3-15M27 24l2 10m7-10-2 10" />
-      {scored ? (
-        <>
-          <path d="M6 12c8-8 18-7 23 1m-4-2 4 2-1-5" opacity=".75" />
-          <circle cx="31" cy="28" r="6" fill={color} />
-          <path d="M25 28h12M31 22v12M29 39v3m5-3v3" />
-        </>
-      ) : (
-        <>
-          <path d="M8 6c8-4 16 0 18 8" opacity=".65" />
-          <circle cx="12" cy="14" r="6" fill={color} />
-          <path d="M6 14h12M12 8v12M20 16l-3 4m4 2-4 1M15 24l-8 9m0 0 6-1m-6 1 1-6" />
-        </>
-      )}
-    </svg>
-  )
-}
-
-function HistoryPossessionIcon({ recovered, color }: { recovered: boolean; color: string }) {
-  return recovered ? (
-    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M6 38c-4-9-2-18 6-24L25 5c3-2 5 1 3 4l-5 7h15a3 3 0 0 1 0 6H27h14a3 3 0 0 1 0 6H27h12a3 3 0 0 1 0 6H26h8a3 3 0 0 1 0 6H19c-5 0-10-1-13-2z" />
-    </svg>
-  ) : (
-    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M5 27l4 15 8-16 5 16 8-19M25 18l4-3" />
-      <circle cx="36" cy="11" r="7" fill={color} />
-      <path d="M30 8c4 1 7 4 10 8M34 5c2 4 2 8 0 13M29 13c6-3 9-3 14-1" />
-    </svg>
-  )
-}
-
-function HistoryFoulIcon({ received }: { received: boolean }) {
-  return received ? (
-    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M15 8l6 4h6l6-4 9 8-5 8-4-2v18H15V22l-4 2-5-8zM21 12c0 4 6 4 6 0" />
-      <path d="M3 26l8 3M3 33l8-1m-5 8 7-4" />
-    </svg>
-  ) : (
-    <span className="relative block size-10">
-      <Hand className="absolute bottom-0 left-0 size-8 rotate-45" strokeWidth={2} />
-      <svg className="absolute right-0 top-0 size-5" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
-        <path d="m7 7 2-5m4 8 5-2m-8 5 4 5" />
-      </svg>
-    </span>
-  )
-}
-
-function HistoryReboundIcon({ color }: { color: string }) {
-  return (
-    <svg className="size-10" viewBox="0 0 48 48" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M41 5v26M21 15h20M24 16l2 10h12l2-10" />
-      <path d="M25 18l12 8m2-8-12 8m3-9 1 9m4-9-1 9" strokeWidth="1.5" />
-      <circle cx="21" cy="25" r="6" fill={color} />
-      <path d="M15 25h12M21 19v12" />
-    </svg>
-  )
-}
-
-function HistoryEventBadge({ type, color, made }: {
-  type: HistoryBadgeType
-  color: string
-  made?: boolean
-}) {
-  const isShot = type === "points" || type === "shot" || type === "free_throw"
-  let icon: React.ReactNode
-  if (isShot) icon = <HistoryShotIcon scored={type === "points" || !!made} color={color} />
-  else if (type === "rebound") icon = <HistoryReboundIcon color={color} />
-  else if (type === "foul" || type === "foul_received") icon = <HistoryFoulIcon received={type === "foul_received"} />
-  else if (type === "turnover" || type === "steal") icon = <HistoryPossessionIcon recovered={type === "steal"} color={color} />
-  else if (type === "block" || type === "block_received") icon = <Shield className="size-5" strokeWidth={2} />
-  else if (type === "substitution_in") icon = <ArrowUpRight className="size-5" strokeWidth={2.5} />
-  else if (type === "substitution_out") icon = <ArrowDownRight className="size-5" strokeWidth={2.5} />
-  else if (type === "timeout") icon = <Timer className="size-5" strokeWidth={2} />
-  else if (type === "assist") icon = <MoveRight className="size-5" strokeWidth={2} />
-  else icon = <Hand className="size-5" strokeWidth={2} />
-
-  const detail = type === "block" ? <ArrowUpRight className="size-3" strokeWidth={3} />
-    : type === "block_received" ? <ArrowDownRight className="size-3" strokeWidth={3} />
-      : null
-
-  return (
-    <span aria-hidden="true" className="relative mt-0.5 flex size-11 shrink-0 items-center justify-center rounded-xl text-white" style={{ backgroundColor: color }}>
-      {icon}
-      {detail && <span className="absolute -bottom-1 -right-1 flex size-4 items-center justify-center rounded-full border border-current bg-background text-foreground">{detail}</span>}
-    </span>
-  )
-}
 
 type DbMatchRow = {
   id: string
@@ -723,6 +624,7 @@ export default function PlanillaPage() {
   // Sustituciones: jugadores en cancha y diálogo
   const [onCourtPlayers, setOnCourtPlayers] = useState<{ home: string[]; away: string[] }>({ home: [], away: [] })
   const [showSubsDialog, setShowSubsDialog] = useState(false)
+  const deferredSubsDialogRef = useRef(false)
   const [subsDialogTeamSide, setSubsDialogTeamSide] = useState<"home" | "away">("home")
   const [subsSelection, setSubsSelection] = useState<string[]>([])
   // Tiempo muerto: diálogo de confirmación y cuenta regresiva de 60s
@@ -1946,24 +1848,7 @@ export default function PlanillaPage() {
 
     // Jugadores: reglas estándar de 5 faltas y combinaciones especiales
     if (!isStaff) {
-      const playerEvents = localEvents.filter((e) => e.playerId === entityId && e.type === "foul")
-
-      const personalFouls = playerEvents.filter((e) => e.foulType === "personal").length
-      const technicalFouls = playerEvents.filter((e) => e.foulType === "technical").length
-      const unsportsmanlikeFouls = playerEvents.filter((e) => e.foulType === "unsportsmanlike").length
-      const disqualifyingFouls = playerEvents.filter((e) => e.foulType === "disqualifying").length
-      const fightFouls = playerEvents.filter((e) => e.foulType === "fight").length
-
-      const personalEquivalentFouls = personalFouls + unsportsmanlikeFouls
-
-      return (
-        personalEquivalentFouls >= 5 ||
-        technicalFouls >= 2 ||
-        unsportsmanlikeFouls >= 2 ||
-        (technicalFouls >= 1 && unsportsmanlikeFouls >= 1) ||
-        disqualifyingFouls >= 1 ||
-        fightFouls >= 1
-      )
+      return playerFoulStatus(localEvents, entityId).disqualified
     }
 
     // Cuerpo técnico y banca
@@ -2225,27 +2110,27 @@ export default function PlanillaPage() {
     [localEvents, onCourtPlayers.home, onCourtPlayers.away, playerSeconds],
   )
 
-  // Jugadores visibles en paneles (solo los en cancha si hay definición)
+  // En juego, una cancha vacía no significa que todos los suplentes estén jugando.
   const visibleHomePlayers = useMemo(
     () =>
-      onCourtPlayers.home.length
+      onCourtPlayers.home.length || match?.status === "en_juego"
         ? homePlayers
             .filter((p) => onCourtPlayers.home.includes(p.id))
             .slice()
             .sort((a, b) => (a.jerseyNumber ?? 0) - (b.jerseyNumber ?? 0))
         : homePlayers.slice().sort((a, b) => (a.jerseyNumber ?? 0) - (b.jerseyNumber ?? 0)),
-    [homePlayers, onCourtPlayers.home],
+    [homePlayers, onCourtPlayers.home, match?.status],
   )
 
   const visibleAwayPlayers = useMemo(
     () =>
-      onCourtPlayers.away.length
+      onCourtPlayers.away.length || match?.status === "en_juego"
         ? awayPlayers
             .filter((p) => onCourtPlayers.away.includes(p.id))
             .slice()
             .sort((a, b) => (a.jerseyNumber ?? 0) - (b.jerseyNumber ?? 0))
         : awayPlayers.slice().sort((a, b) => (a.jerseyNumber ?? 0) - (b.jerseyNumber ?? 0)),
-    [awayPlayers, onCourtPlayers.away],
+    [awayPlayers, onCourtPlayers.away, match?.status],
   )
 
   // Lados visuales en la pestaña Cancha (solo afectan layout, no la lógica interna)
@@ -2430,37 +2315,21 @@ export default function PlanillaPage() {
         console.log(`Equipo ${teamSide} entra en infracción (4 faltas)`)
       }
 
-      // Si esta falta provoca que el jugador quede descalificado, sacarlo de la cancha y abrir sustitución.
-      // Solo aplicamos esta lógica para jugadores (no staff/banca), que son los que aparecen en onCourtPlayers.
-      const nextEventsForPlayer = [...localEvents, event].filter((e) => e.playerId === playerId && e.type === "foul")
-      const personalFouls = nextEventsForPlayer.filter((e) => e.foulType === "personal").length
-      const technicalFouls = nextEventsForPlayer.filter((e) => e.foulType === "technical").length
-      const unsportsmanlikeFouls = nextEventsForPlayer.filter((e) => e.foulType === "unsportsmanlike").length
-      const disqualifyingFouls = nextEventsForPlayer.filter((e) => e.foulType === "disqualifying").length
-      const fightFouls = nextEventsForPlayer.filter((e) => e.foulType === "fight").length
-
-      const personalEquivalentFouls = personalFouls + unsportsmanlikeFouls
-
-      const nowDisqualified =
-        personalEquivalentFouls >= 5 ||
-        technicalFouls >= 2 ||
-        unsportsmanlikeFouls >= 2 ||
-        (technicalFouls >= 1 && unsportsmanlikeFouls >= 1) ||
-        disqualifyingFouls >= 1 ||
-        fightFouls >= 1
+      // La expulsión de un jugador abre la selección de la nueva formación; staff y banca no ocupan plaza.
+      const nowDisqualified = playerFoulStatus([...localEvents, event], playerId).disqualified
 
       if (nowDisqualified && !isStaffFoul) {
-        // Sacar al jugador de la cancha si estaba en onCourtPlayers
+        // La expulsión exige elegir la formación, incluso si la copia local ya quitó al jugador.
         const currentOnCourt = onCourtPlayers[teamSide].filter((id) => id !== playerId)
-        if (currentOnCourt.length !== onCourtPlayers[teamSide].length) {
-          setOnCourtPlayers((prev) => ({ ...prev, [teamSide]: currentOnCourt }))
-        }
+        setOnCourtPlayers((prev) => ({ ...prev, [teamSide]: prev[teamSide].filter((id) => id !== playerId) }))
 
         // Abrir diálogo de sustituciones para este equipo, proponiendo como selección actual
         // los jugadores que permanecen en cancha (sin el expulsado).
         setSubsDialogTeamSide(teamSide)
         setSubsSelection(currentOnCourt)
-        setShowSubsDialog(true)
+        // Otras faltas cierra primero su modal; al terminar, se abre el de sustituciones.
+        if (showOtherFoulDialog) deferredSubsDialogRef.current = true
+        else setShowSubsDialog(true)
       }
     },
     [
@@ -2476,6 +2345,7 @@ export default function PlanillaPage() {
       sendEventToServer,
       localEvents,
       onCourtPlayers,
+      showOtherFoulDialog,
     ],
   )
 
@@ -2529,25 +2399,7 @@ export default function PlanillaPage() {
     // permitir que vuelva a estar en cancha (si no fue sustituido después).
     if (teamSideForEvent && lastEvent.type === "foul" && lastEvent.playerId &&
         !isStaffActorId(lastEvent.playerId)) {
-      const remainingFouls = localEvents
-        .slice(0, -1)
-        .filter((e) => e.playerId === lastEvent.playerId && e.type === "foul")
-
-      const personalFouls = remainingFouls.filter((e) => e.foulType === "personal").length
-      const technicalFouls = remainingFouls.filter((e) => e.foulType === "technical").length
-      const unsportsmanlikeFouls = remainingFouls.filter((e) => e.foulType === "unsportsmanlike").length
-      const disqualifyingFouls = remainingFouls.filter((e) => e.foulType === "disqualifying").length
-      const fightFouls = remainingFouls.filter((e) => e.foulType === "fight").length
-
-      const personalEquivalentFouls = personalFouls + unsportsmanlikeFouls
-
-      const stillDisqualified =
-        personalEquivalentFouls >= 5 ||
-        technicalFouls >= 2 ||
-        unsportsmanlikeFouls >= 2 ||
-        (technicalFouls >= 1 && unsportsmanlikeFouls >= 1) ||
-        disqualifyingFouls >= 1 ||
-        fightFouls >= 1
+      const stillDisqualified = playerFoulStatus(localEvents.slice(0, -1), lastEvent.playerId).disqualified
 
       if (!stillDisqualified) {
         setOnCourtPlayers((prev) => {
@@ -5740,7 +5592,15 @@ export default function PlanillaPage() {
 
       {/* Diálogo de Otras Faltas */}
       <Dialog open={showOtherFoulDialog} onOpenChange={setShowOtherFoulDialog}>
-        <DialogContent className="max-w-md">
+        <DialogContent
+          className="max-w-md"
+          onCloseAutoFocus={(event) => {
+            if (!deferredSubsDialogRef.current) return
+            event.preventDefault()
+            deferredSubsDialogRef.current = false
+            setShowSubsDialog(true)
+          }}
+        >
           <DialogHeader>
             <DialogTitle>Otras Faltas</DialogTitle>
           </DialogHeader>
@@ -5913,7 +5773,33 @@ export default function PlanillaPage() {
                           )
                         })
 
-                        return items.filter(Boolean)
+                        const captainId = selectedFoulTeam === "home" ? captainHomeId : captainAwayId
+                        const captain = (selectedFoulTeam === "home" ? homePlayers : awayPlayers)
+                          .find((player) => player.id === captainId)
+                        const noRegisteredCoach = staffIds.every((id: string) => staffData[id]?.role === "asistente")
+                        const teamId = selectedFoulTeam === "home" ? homeTeam.id : awayTeam.id
+                        const coachActorId = `tech-${teamId}`
+
+                        return (
+                          <>
+                            {items.filter(Boolean)}
+                            {selectedFoulType === "technical" && captain && noRegisteredCoach && (
+                              <Button
+                                key="captain-coach"
+                                variant="outline"
+                                className="h-auto min-h-9 w-full justify-start whitespace-normal text-left text-xs"
+                                onClick={() => {
+                                  addFoul(coachActorId, selectedFoulTeam, "technical")
+                                  setShowOtherFoulDialog(false)
+                                }}
+                                disabled={isEntityDisqualified(coachActorId)}
+                              >
+                                <span className="mr-2 font-medium text-primary">DT</span>
+                                {captain.lastName.toUpperCase()}, {captain.firstName} (capitán entrenador)
+                              </Button>
+                            )}
+                          </>
+                        )
                       })()}
                     </div>
 

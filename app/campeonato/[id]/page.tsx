@@ -6,7 +6,8 @@ import { useRouter } from "next/navigation"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
-import { Activity, Calendar, Trophy, Users, ArrowLeft } from "lucide-react"
+import { Activity, Calendar, Trophy, Users, ArrowLeft, Search, X } from "lucide-react"
+import { Input } from "@/components/ui/input"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
 import { SERIES_RESOLVED_REASON } from "@/lib/playoff-series"
@@ -55,6 +56,9 @@ interface ChampionshipPageProps {
   params: Promise<{ id: string }>
 }
 
+const normalizeTeamName = (value: string) =>
+  value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLocaleLowerCase("es")
+
 export default function ChampionshipPage({ params }: ChampionshipPageProps) {
   const { id } = use(params)
   const router = useRouter()
@@ -95,6 +99,7 @@ export default function ChampionshipPage({ params }: ChampionshipPageProps) {
   const [activeTab, setActiveTab] = useState<"fechas" | "en_vivo" | "tabla" | "equipos">("fechas")
   // Filtro de fase para el fixture (fase_regular, cuartos, semifinal, final)
   const [phaseFilter, setPhaseFilter] = useState<"fase_regular" | "octavos" | "cuartos" | "semifinal" | "final">("fase_regular")
+  const [teamQuery, setTeamQuery] = useState("")
   // Estado colapsado/expandido por grupo de fecha
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
 
@@ -508,9 +513,10 @@ export default function ChampionshipPage({ params }: ChampionshipPageProps) {
     const phaseOrder: Record<string, number> = {
       fase_regular: 0,
       playoff: 1,
-      cuartos: 2,
-      semifinal: 3,
-      final: 4,
+      octavos: 2,
+      cuartos: 3,
+      semifinal: 4,
+      final: 5,
     }
 
     list.sort((a, b) => {
@@ -536,17 +542,23 @@ export default function ChampionshipPage({ params }: ChampionshipPageProps) {
       })
     }
 
-    // Filtrar por fase seleccionada
-    const filtered = Array.from(acc.values()).filter((g) => (g.phase ?? "fase_regular") === phaseFilter)
+    const query = normalizeTeamName(teamQuery)
+    if (query) {
+      return list
+        .map((group) => ({
+          ...group,
+          matches: group.matches.filter((match) =>
+            normalizeTeamName(match.homeTeamName).includes(query) ||
+            normalizeTeamName(match.awayTeamName).includes(query)),
+        }))
+        .filter((group) => group.matches.length > 0)
+    }
 
-    return filtered.sort((a, b) => {
-      if ((a.round ?? 1) !== (b.round ?? 1)) {
-        return (a.round ?? 1) - (b.round ?? 1)
-      }
-      if ((a.zoneCode ?? "") !== (b.zoneCode ?? "")) return (a.zoneCode ?? "").localeCompare(b.zoneCode ?? "")
-      return 0
-    })
-  }, [matches, phaseFilter])
+    return list.filter((group) => (group.phase ?? "fase_regular") === phaseFilter)
+  }, [matches, phaseFilter, teamQuery])
+
+  const searchingTeam = Boolean(teamQuery.trim())
+  const filteredMatchCount = groupedFixture.reduce((total, group) => total + group.matches.length, 0)
 
   const branchColors = {
     masculino: "bg-blue-500/10 text-blue-600 border-blue-500/20",
@@ -750,8 +762,37 @@ export default function ChampionshipPage({ params }: ChampionshipPageProps) {
 
           {/* Fechas: lista de partidos agrupados por ronda */}
           <TabsContent value="fechas" className="mt-4">
+            <div className="mb-5 max-w-md space-y-2">
+              <label htmlFor="fixture-team-search" className="text-sm font-medium">Buscar equipo</label>
+              <div className="relative">
+                <Search aria-hidden="true" className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  id="fixture-team-search"
+                  value={teamQuery}
+                  onChange={(event) => setTeamQuery(event.target.value)}
+                  placeholder="Nombre del equipo"
+                  autoComplete="off"
+                  className="pl-9 pr-10"
+                />
+                {teamQuery && (
+                  <button
+                    type="button"
+                    aria-label="Limpiar búsqueda de equipo"
+                    onClick={() => setTeamQuery("")}
+                    className="absolute right-1 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <X aria-hidden="true" className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+              {searchingTeam && (
+                <p className="text-sm text-muted-foreground" aria-live="polite">
+                  {filteredMatchCount} {filteredMatchCount === 1 ? "partido" : "partidos"} en todas las fases
+                </p>
+              )}
+            </div>
             {/* Filtro de fase */}
-            <div className="flex flex-wrap gap-2 mb-4">
+            {!searchingTeam && <div className="flex flex-wrap gap-2 mb-4">
               <Button
                 size="sm"
                 variant={phaseFilter === "fase_regular" ? "default" : "outline"}
@@ -795,19 +836,21 @@ export default function ChampionshipPage({ params }: ChampionshipPageProps) {
                   Final
                 </Button>
               )}
-            </div>
+            </div>}
 
             <div className="space-y-6">
               {groupedFixture.length === 0 ? (
                 <Card>
-                  <CardContent className="py-8 text-center text-muted-foreground">
-                    No hay partidos cargados todavía para este torneo.
+                  <CardContent className="py-8 text-center text-muted-foreground" role="status">
+                    {searchingTeam
+                      ? `No encontramos partidos para “${teamQuery.trim()}”. Probá con otro nombre de equipo.`
+                      : matches.length ? "No hay partidos en esta fase." : "No hay partidos cargados todavía para este torneo."}
                   </CardContent>
                 </Card>
               ) : (
                 groupedFixture.map((group) => {
                   const groupKey = `${group.phase ?? "fase_regular"}-${group.round}-${group.zoneCode ?? ""}`
-                  const collapsed = collapsedGroups[groupKey] ?? false
+                  const collapsed = !searchingTeam && (collapsedGroups[groupKey] ?? false)
 
                   return (
                     <section key={groupKey} className="space-y-3">
@@ -821,9 +864,23 @@ export default function ChampionshipPage({ params }: ChampionshipPageProps) {
                           }))
                         }
                       >
-                        <h2 className="text-lg font-semibold">
-                          Fecha {group.round} {group.zoneCode ? `- Zona ${group.zoneCode}` : ""}
-                        </h2>
+                        <div>
+                          {searchingTeam && (
+                            <span className="text-xs text-muted-foreground">
+                              {({
+                                fase_regular: "Fase de grupos",
+                                playoff: "Playoffs",
+                                octavos: "Octavos de final",
+                                cuartos: "Cuartos de final",
+                                semifinal: "Semifinales",
+                                final: "Final",
+                              } as Record<string, string>)[group.phase ?? "fase_regular"] ?? "Otra fase"}
+                            </span>
+                          )}
+                          <h2 className="text-lg font-semibold">
+                            Fecha {group.round} {group.zoneCode ? `- Zona ${group.zoneCode}` : ""}
+                          </h2>
+                        </div>
                         <span className="text-sm text-muted-foreground">{collapsed ? "➤" : "▼"}</span>
                       </button>
 

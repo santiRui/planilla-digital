@@ -16,7 +16,7 @@ import { Label } from "@/components/ui/label"
 import { Checkbox } from "@/components/ui/checkbox"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
 import type { Player } from "@/lib/types"
-import { snapshotTeamNumbers } from "@/lib/preplanilla-state"
+import { MAX_STARTERS, MIN_STARTERS, snapshotTeamNumbers } from "@/lib/preplanilla-state"
 import { jerseyConflicts } from "@/lib/preplanilla-jerseys"
 import { ArrowLeft, CheckCircle2, Circle, Play } from "lucide-react"
 
@@ -347,7 +347,7 @@ export default function PrePlanillaPage() {
     setSendError(null)
     setSendSuccess(false)
     if (!selection.home.confirmed || !selection.away.confirmed) {
-      setSendError("Confirmá los cinco iniciales de ambos equipos antes de enviar los datos.")
+      setSendError("Confirmá entre 3 y 5 iniciales con capitán/a por equipo antes de enviar los datos.")
       return
     }
     const conflictSide = firstConflictSide(selection)
@@ -846,7 +846,7 @@ export default function PrePlanillaPage() {
       const cur = prev[activeSide]
       if (!cur.selectedPlayerIds.includes(playerId)) return prev
       const exists = cur.starters.includes(playerId)
-      if (!exists && cur.starters.length >= 5) return prev
+      if (!exists && cur.starters.length >= MAX_STARTERS) return prev
       const nextStarters = exists
         ? cur.starters.filter((id: string) => id !== playerId)
         : [...cur.starters, playerId]
@@ -859,7 +859,7 @@ export default function PrePlanillaPage() {
     setState((prev: PrePlanillaState) => {
       const cur = prev[activeSide]
       if (!cur.selectedPlayerIds.includes(playerId)) return prev
-      if (!cur.starters.includes(playerId) && cur.starters.length >= 5) return prev
+      if (!cur.starters.includes(playerId) && cur.starters.length >= MAX_STARTERS) return prev
       const nextStarters = cur.starters.includes(playerId) ? cur.starters : [...cur.starters, playerId]
       return { ...prev, [activeSide]: { ...cur, starters: nextStarters, captainId: playerId } }
     })
@@ -867,7 +867,7 @@ export default function PrePlanillaPage() {
 
   const canContinueRoster = () => {
     if (!activeTeam) return false
-    return activeState.selectedPlayerIds.length >= 5
+    return activeState.selectedPlayerIds.length >= MIN_STARTERS
   }
 
   const toggleSelectAllPlayers = () => {
@@ -900,7 +900,7 @@ export default function PrePlanillaPage() {
   }
 
   const canContinueStarters = () => {
-    if (activeState.starters.length !== 5) return false
+    if (activeState.starters.length < MIN_STARTERS || activeState.starters.length > MAX_STARTERS) return false
     if (!activeState.captainId) return false
     if (!activeState.starters.includes(activeState.captainId)) return false
     return true
@@ -1356,7 +1356,7 @@ export default function PrePlanillaPage() {
           </div>
 
           <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
-            <div>Iniciales: {activeState.starters.length}/5</div>
+            <div>Iniciales: {activeState.starters.length}/{MAX_STARTERS} (mín. {MIN_STARTERS})</div>
             <div>Capitán: {activeState.captainId ? "OK" : "Falta"}</div>
           </div>
 

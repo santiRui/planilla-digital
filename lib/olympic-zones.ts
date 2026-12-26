@@ -1,36 +1,28 @@
-export type ZoneStanding = {
-  teamId: string
-  points: number
-  pointsFor: number
-  pointsAgainst: number
-}
+import { sortStandingsByTiebreak, type TiebreakMatch, type TiebreakStanding } from "./standings-tiebreak.ts"
 
-export type ZoneMatch = {
+export type ZoneStanding = TiebreakStanding
+export type ZoneMatch = TiebreakMatch
+
+export function olympicGroupMatches<T extends {
   homeTeamId: string
   awayTeamId: string
-  homeScore?: number | null
-  awayScore?: number | null
-  status: string
+  zoneCode?: string | null
+  phase?: string | null
+}>(
+  matches: readonly T[],
+  teamIds: readonly string[],
+  group: "G" | "P",
+): T[] {
+  const members = new Set(teamIds)
+  return matches.filter((match) =>
+    match.phase === "fase_regular" &&
+    members.has(match.homeTeamId) && members.has(match.awayTeamId) &&
+    (match.zoneCode === group || (match.zoneCode !== "G" && match.zoneCode !== "P")),
+  )
 }
 
 export function sortOlympicStandings<T extends ZoneStanding>(rows: readonly T[], matches: readonly ZoneMatch[]): T[] {
-  return [...rows].sort((a, b) => {
-    if (a.points !== b.points) return b.points - a.points
-    let directDiff = 0
-    let played = 0
-    for (const match of matches) {
-      if (match.status !== "finalizado" || match.homeScore == null || match.awayScore == null) continue
-      if (!((match.homeTeamId === a.teamId && match.awayTeamId === b.teamId) ||
-        (match.homeTeamId === b.teamId && match.awayTeamId === a.teamId))) continue
-      directDiff += match.homeTeamId === a.teamId
-        ? match.homeScore - match.awayScore
-        : match.awayScore - match.homeScore
-      played++
-    }
-    if (played && directDiff) return directDiff > 0 ? -1 : 1
-    const diff = (b.pointsFor - b.pointsAgainst) - (a.pointsFor - a.pointsAgainst)
-    return diff || b.pointsFor - a.pointsFor || a.teamId.localeCompare(b.teamId)
-  })
+  return sortStandingsByTiebreak(rows, matches)
 }
 
 export function splitOlympicZones<T extends ZoneStanding>(

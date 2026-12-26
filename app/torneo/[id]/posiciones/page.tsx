@@ -10,6 +10,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Trophy, ArrowLeft } from "lucide-react"
 import { useAppStore } from "@/lib/store"
 import { cn } from "@/lib/utils"
+import { sortStandingsByTiebreak } from "@/lib/standings-tiebreak"
 
 export default function TournamentStandingsPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
@@ -105,45 +106,10 @@ export default function TournamentStandingsPage({ params }: { params: Promise<{ 
                 (m) => m.categoryId === category.id && m.phase === "fase_regular" && m.status === "finalizado",
               )
 
-              const headToHeadDiff = (teamA: string, teamB: string) => {
-                let diffA = 0
-                let games = 0
-                for (const m of categoryMatches) {
-                  const involvesA = m.homeTeamId === teamA || m.awayTeamId === teamA
-                  const involvesB = m.homeTeamId === teamB || m.awayTeamId === teamB
-                  if (!involvesA || !involvesB) continue
-
-                  const aIsHome = m.homeTeamId === teamA
-                  const aScore = aIsHome ? (m.homeScore ?? 0) : (m.awayScore ?? 0)
-                  const bScore = aIsHome ? (m.awayScore ?? 0) : (m.homeScore ?? 0)
-
-                  diffA += aScore - bScore
-                  games += 1
-                }
-                return { diffA, games }
-              }
-
-              const categoryStandings = standings
-                .filter((s) => s.categoryId === category.id)
-                .sort((a, b) => {
-                  if (b.points !== a.points) return b.points - a.points
-
-                  const aNp = (a as any).np ?? 0
-                  const bNp = (b as any).np ?? 0
-                  if (aNp !== bNp) {
-                    return aNp > 0 && bNp === 0 ? 1 : -1
-                  }
-
-                  const { diffA, games } = headToHeadDiff(a.teamId, b.teamId)
-                  if (games > 0 && diffA !== 0) {
-                    return diffA > 0 ? -1 : 1
-                  }
-
-                  const aDiff = a.pointsFor - a.pointsAgainst
-                  const bDiff = b.pointsFor - b.pointsAgainst
-                  if (bDiff !== aDiff) return bDiff - aDiff
-                  return b.pointsFor - a.pointsFor
-                })
+              const categoryStandings = sortStandingsByTiebreak(
+                standings.filter((s) => s.categoryId === category.id),
+                categoryMatches,
+              )
 
               return (
                 <Card key={category.id}>

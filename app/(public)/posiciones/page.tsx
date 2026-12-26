@@ -6,21 +6,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useAppStore } from "@/lib/store"
 import { Trophy, TrendingUp, TrendingDown, Minus } from "lucide-react"
+import { sortStandingsByTiebreak } from "@/lib/standings-tiebreak"
 
 export default function PosicionesPage() {
-  const { standings, teams, categories } = useAppStore()
+  const { standings, teams, categories, matches } = useAppStore()
   const [selectedCategory, setSelectedCategory] = useState(categories[0]?.id || "")
 
-  const categoryStandings = standings
-    .filter((s) => s.categoryId === selectedCategory)
-    .sort((a, b) => {
-      // Sort by points first, then by point difference
-      if (b.points !== a.points) return b.points - a.points
-      if (a.np !== b.np) return a.np - b.np
-      const aDiff = a.pointsFor - a.pointsAgainst
-      const bDiff = b.pointsFor - b.pointsAgainst
-      return bDiff - aDiff
-    })
+  const categoryStandings = sortStandingsByTiebreak(
+    standings.filter((s) => s.categoryId === selectedCategory),
+    matches.filter((m) => m.categoryId === selectedCategory && m.phase === "fase_regular"),
+  )
 
   const getTeam = (id: string) => teams.find((t) => t.id === id)
 

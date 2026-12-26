@@ -6,6 +6,7 @@ import { createSupabaseServerClient } from "@/lib/supabase/server"
 import { readyNextRound } from "@/lib/olympic-playoffs"
 import { normalNextMatchups, seriesResult, SERIES_RESOLVED_REASON } from "@/lib/playoff-series"
 import { addMatchStandingResult, matchStandingResult } from "@/lib/match-standing-result"
+import { sortStandingsByTiebreak } from "@/lib/standings-tiebreak"
 
 const updateResultSchema = z.object({
   status: z.enum(["programado", "en_juego", "finalizado", "suspendido", "demorado"]).optional(),
@@ -171,18 +172,16 @@ function computeStandings(teamIds: string[], finalMatches: MatchLite[]): Standin
     addMatchStandingResult(away, result.away)
   }
 
-  const list = Array.from(rows.values())
-
-  list.sort((a, b) => {
-    if (b.points !== a.points) return b.points - a.points
-    if (a.np !== b.np) return a.np - b.np
-    const aDiff = a.pointsFor - a.pointsAgainst
-    const bDiff = b.pointsFor - b.pointsAgainst
-    if (bDiff !== aDiff) return bDiff - aDiff
-    return b.pointsFor - a.pointsFor
-  })
-
-  return list
+  return sortStandingsByTiebreak(
+    Array.from(rows.values()),
+    finalMatches.map((m) => ({
+      homeTeamId: m.home_team_id,
+      awayTeamId: m.away_team_id,
+      homeScore: m.home_score,
+      awayScore: m.away_score,
+      status: "finalizado",
+    })),
+  )
 }
 
 async function cancelUnplayedSeriesGames(adminClient: SupabaseClient, seriesId: string) {

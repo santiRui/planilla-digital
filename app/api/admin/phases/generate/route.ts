@@ -2,10 +2,11 @@ import { NextResponse } from "next/server"
 import { z } from "zod"
 import { createSupabaseAdminClient } from "@/lib/supabase/admin"
 import { createSupabaseServerClient } from "@/lib/supabase/server"
-import { matchPairKey, selectOlympicPlayoffTeams, sortOlympicStandings, splitOlympicZones, unplayedCrossZonePairs, type ZoneMatch } from "@/lib/olympic-zones"
+import { matchPairKey, olympicGroupMatches, selectOlympicPlayoffTeams, sortOlympicStandings, splitOlympicZones, unplayedCrossZonePairs, type ZoneMatch } from "@/lib/olympic-zones"
 import { gamesForKnockoutPhase, seededBracket, startingKnockoutPhase } from "@/lib/olympic-playoffs"
 import { normalOpeningSeries } from "@/lib/playoff-series"
 import { addMatchStandingResult, matchStandingResult } from "@/lib/match-standing-result"
+import { sortStandingsByTiebreak } from "@/lib/standings-tiebreak"
 
 const generatePhaseSchema = z.object({
   tournamentId: z.string().min(1),
@@ -126,55 +127,10 @@ function computeStandings(teamIds: string[], matches: MatchLite[]): StandingRow[
     addMatchStandingResult(away, result.away)
   }
 
-  const list = Array.from(rows.values())
-
-  // Helper: diferencia de puntos en enfrentamientos directos entre dos equipos
-  const headToHeadDiff = (teamA: string, teamB: string) => {
-    let diffA = 0
-    let games = 0
-    for (const m of matches) {
-      if ((m.phase ?? null) !== "fase_regular") continue
-      if ((m as any).status !== "finalizado") continue
-      const involvesA = m.home_team_id === teamA || m.away_team_id === teamA
-      const involvesB = m.home_team_id === teamB || m.away_team_id === teamB
-      if (!involvesA || !involvesB) continue
-
-      const aIsHome = m.home_team_id === teamA
-      const homeScore = m.home_score ?? 0
-      const awayScore = m.away_score ?? 0
-      const aScore = aIsHome ? homeScore : awayScore
-      const bScore = aIsHome ? awayScore : homeScore
-
-      diffA += aScore - bScore
-      games += 1
-    }
-    return { diffA, games }
-  }
-
-  list.sort((a, b) => {
-    if (b.points !== a.points) return b.points - a.points
-
-    // Regla NP: el que no tiene NP va arriba si el otro sí tiene.
-    const aHasNp = a.np > 0
-    const bHasNp = b.np > 0
-    if (aHasNp !== bHasNp) {
-      return aHasNp ? 1 : -1
-    }
-
-    // Confrontación mutua como siguiente criterio
-    const { diffA, games } = headToHeadDiff(a.teamId, b.teamId)
-    if (games > 0 && diffA !== 0) {
-      return diffA > 0 ? -1 : 1
-    }
-
-    // Si siguen empatados, diferencia general y luego puntos a favor
-    const aDiff = a.pointsFor - a.pointsAgainst
-    const bDiff = b.pointsFor - b.pointsAgainst
-    if (bDiff !== aDiff) return bDiff - aDiff
-    return b.pointsFor - a.pointsFor
-  })
-
-  return list
+  return sortStandingsByTiebreak(
+    Array.from(rows.values()),
+    asZoneMatches(matches.filter((m) => m.phase === "fase_regular")),
+  )
 }
 
 export async function POST(req: Request) {
@@ -438,10 +394,18 @@ export async function POST(req: Request) {
         ),
       )
 
-      const overallStandings = computeStandings(teamIds, regularMatches)
-      const gpZoneMatches = asZoneMatches(regularMatches)
-      const standingsG = sortOlympicStandings(overallStandings.filter((r) => gTeamIds.includes(r.teamId)), gpZoneMatches)
-      const standingsP = sortOlympicStandings(overallStandings.filter((r) => pTeamIds.includes(r.teamId)), gpZoneMatches)
+      const groupMatches = regularMatches.map((m) => ({
+        ...m,
+        homeTeamId: m.home_team_id,
+        awayTeamId: m.away_team_id,
+        zoneCode: m.zone_code,
+      }))
+      const standingsForGroup = (ids: string[], group: "G" | "P") => {
+        const counted = olympicGroupMatches(groupMatches, ids, group)
+        return sortOlympicStandings(computeStandings(ids, counted), asZoneMatches(counted))
+      }
+      const standingsG = standingsForGroup(gTeamIds, "G")
+      const standingsP = standingsForGroup(pTeamIds, "P")
 
       // Los cupos se leen de la configuración guardada para el torneo.
       const { data: joConfig, error: joConfigError } = await auth.adminClient
@@ -469,7 +433,7 @@ export async function POST(req: Request) {
         )
       }
 
-      let qualified
+      let qualified: StandingRow[]
       try {
         qualified = selectOlympicPlayoffTeams(standingsG, standingsP, fromG, fromP)
       } catch (error) {
@@ -479,7 +443,7 @@ export async function POST(req: Request) {
         const seeds = parsed.data.seededTeamIds
         const selectedByServer = new Map(qualified.map((row) => [row.teamId, row]))
         if (seeds.length !== total || new Set(seeds).size !== total ||
-            seeds.some((id) => !selectedByServer.has(id)) ||
+            seeds.some((id, index) => id !== qualified[index]?.teamId) ||
             seeds.slice(0, fromG).some((id) => !gTeamIds.includes(id)) ||
             seeds.slice(fromG).some((id) => !pTeamIds.includes(id))) {
           return NextResponse.json(

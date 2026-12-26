@@ -8,6 +8,9 @@ export type PreplanillaTeamSelection = {
 
 export type RosterPlayer = { id: string; team_id: string; jersey_number: number }
 
+export const MIN_STARTERS = 3
+export const MAX_STARTERS = 5
+
 export function snapshotTeamNumbers<T extends PreplanillaTeamSelection>(
   state: T,
   roster: readonly { id: string; jerseyNumber: number }[],
@@ -29,11 +32,11 @@ export function validateTeamSelection(
 ): { error: string; status: number } | null {
   const selected = new Set(state.selectedPlayerIds)
   const starters = new Set(state.starters)
-  if (!state.confirmed || selected.size < 5 || selected.size !== state.selectedPlayerIds.length ||
-    starters.size !== 5 || state.starters.length !== 5 ||
+  if (!state.confirmed || selected.size < MIN_STARTERS || selected.size !== state.selectedPlayerIds.length ||
+    starters.size < MIN_STARTERS || starters.size > MAX_STARTERS || starters.size !== state.starters.length ||
     [...starters].some((id) => !selected.has(id)) ||
     !state.captainId || !starters.has(state.captainId)) {
-    return { error: `Completá y confirmá cinco iniciales y el capitán del equipo ${label}.`, status: 400 }
+    return { error: `Confirmá entre ${MIN_STARTERS} y ${MAX_STARTERS} iniciales con capitán/a en el equipo ${label}.`, status: 400 }
   }
   if ([...selected, ...Object.keys(state.jerseyByPlayerId)].some((id) => rosterById.get(id)?.team_id !== teamId)) {
     return { error: `Hay jugadores del equipo ${label} que no pertenecen al partido.`, status: 400 }

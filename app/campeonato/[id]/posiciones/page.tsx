@@ -3,13 +3,15 @@
 import { use, useEffect, useMemo, useState } from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Activity, ArrowLeft, Trophy } from "lucide-react"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { createSupabaseBrowserClient } from "@/lib/supabase/browser"
 import { addMatchStandingResult, matchStandingResult } from "@/lib/match-standing-result"
+import { olympicGroupMatches, sortOlympicStandings } from "@/lib/olympic-zones"
+import { sortStandingsByTiebreak } from "@/lib/standings-tiebreak"
 
 interface PosicionesPageProps {
   params: Promise<{ id: string }>
@@ -19,6 +21,7 @@ type Tournament = {
   id: string
   name: string
   categoryId?: string | null
+  format?: string | null
 }
 
 type Team = {
@@ -34,6 +37,7 @@ type MatchRow = {
   homeTeamId: string
   awayTeamId: string
   phase: string
+  zoneCode?: string | null
   status: "programado" | "en_juego" | "finalizado"
   homeScore?: number
   awayScore?: number
@@ -94,57 +98,10 @@ function computeStandings(teams: Team[], matches: MatchRow[]): StandingRow[] {
     addMatchStandingResult(away, result.away)
   }
 
-  const list = Array.from(rows.values())
-
-  // Helper: head-to-head point differential between two teams, considering only fase_regular & finalizado
-  const headToHeadDiff = (teamA: string, teamB: string) => {
-    let diffA = 0
-    let games = 0
-    for (const m of matches) {
-      if (m.phase !== "fase_regular") continue
-      if (m.status !== "finalizado") continue
-      const involvesA = m.homeTeamId === teamA || m.awayTeamId === teamA
-      const involvesB = m.homeTeamId === teamB || m.awayTeamId === teamB
-      if (!involvesA || !involvesB) continue
-
-      const aIsHome = m.homeTeamId === teamA
-      const homeScore = m.homeScore ?? 0
-      const awayScore = m.awayScore ?? 0
-      const aScore = aIsHome ? homeScore : awayScore
-      const bScore = aIsHome ? awayScore : homeScore
-
-      diffA += aScore - bScore
-      games += 1
-    }
-    return { diffA, games }
-  }
-
-  list.sort((a, b) => {
-    if (b.points !== a.points) return b.points - a.points
-
-    // Regla de NP: si uno tiene al menos una no presentación y el otro ninguna,
-    // el que no tiene NP queda arriba. Si ambos tienen 0 o ambos tienen >=1, se sigue.
-    const aHasNp = a.np > 0
-    const bHasNp = b.np > 0
-    if (aHasNp !== bHasNp) {
-      return aHasNp ? 1 : -1
-    }
-
-    // Confrontación mutua como primer desempate cuando están empatados en puntos
-    const { diffA, games } = headToHeadDiff(a.teamId, b.teamId)
-    if (games > 0 && diffA !== 0) {
-      return diffA > 0 ? -1 : 1
-    }
-
-    // Si la confrontación mutua está igualada o no hay partidos entre ellos,
-    // usamos diferencia de gol general y luego puntos a favor
-    const aDiff = a.pointsFor - a.pointsAgainst
-    const bDiff = b.pointsFor - b.pointsAgainst
-    if (bDiff !== aDiff) return bDiff - aDiff
-    return b.pointsFor - a.pointsFor
-  })
-
-  return list
+  return sortStandingsByTiebreak(
+    Array.from(rows.values()),
+    matches.filter((m) => m.phase === "fase_regular"),
+  )
 }
 
 function computeProjectedStandings(teams: Team[], matches: MatchRow[]): StandingRow[] {
@@ -166,6 +123,8 @@ function computeProjectedStandings(teams: Team[], matches: MatchRow[]): Standing
     const awayScore =
       typeof m.liveAwayScore === "number" && m.liveAwayScore >= 0 ? m.liveAwayScore : m.awayScore ?? 0
 
+    if (homeScore === 0 && awayScore === 0 && m.homeScore == null && m.awayScore == null) continue
+
     home.played += 1
     away.played += 1
 
@@ -178,59 +137,25 @@ function computeProjectedStandings(teams: Team[], matches: MatchRow[]): Standing
     if (homeScore > awayScore) {
       home.won += 1
       away.lost += 1
+      home.points += 2
+      away.points += 1
     } else if (awayScore > homeScore) {
       away.won += 1
       home.lost += 1
+      away.points += 2
+      home.points += 1
     }
   }
 
-  const list = Array.from(rows.values())
-
-  const headToHeadDiff = (teamA: string, teamB: string) => {
-    let diffA = 0
-    let games = 0
-    for (const m of matches) {
-      if (m.phase !== "fase_regular") continue
-      if (m.status !== "finalizado" && m.status !== "en_juego") continue
-      const involvesA = m.homeTeamId === teamA || m.awayTeamId === teamA
-      const involvesB = m.homeTeamId === teamB || m.awayTeamId === teamB
-      if (!involvesA || !involvesB) continue
-
-      const aIsHome = m.homeTeamId === teamA
-      const homeScore =
-        typeof m.liveHomeScore === "number" && m.liveHomeScore >= 0 ? m.liveHomeScore : m.homeScore ?? 0
-      const awayScore =
-        typeof m.liveAwayScore === "number" && m.liveAwayScore >= 0 ? m.liveAwayScore : m.awayScore ?? 0
-      const aScore = aIsHome ? homeScore : awayScore
-      const bScore = aIsHome ? awayScore : homeScore
-
-      diffA += aScore - bScore
-      games += 1
-    }
-    return { diffA, games }
-  }
-
-  list.sort((a, b) => {
-    if (b.points !== a.points) return b.points - a.points
-
-    const aHasNp = a.np > 0
-    const bHasNp = b.np > 0
-    if (aHasNp !== bHasNp) {
-      return aHasNp ? 1 : -1
-    }
-
-    const { diffA, games } = headToHeadDiff(a.teamId, b.teamId)
-    if (games > 0 && diffA !== 0) {
-      return diffA > 0 ? -1 : 1
-    }
-
-    const aDiff = a.pointsFor - a.pointsAgainst
-    const bDiff = b.pointsFor - b.pointsAgainst
-    if (bDiff !== aDiff) return bDiff - aDiff
-    return b.pointsFor - a.pointsFor
-  })
-
-  return list
+  const tiebreakMatches = matches
+    .filter((m) => m.phase === "fase_regular")
+    .map((m) => m.status === "en_juego" ? {
+      ...m,
+      status: "finalizado",
+      homeScore: typeof m.liveHomeScore === "number" && m.liveHomeScore >= 0 ? m.liveHomeScore : m.homeScore ?? 0,
+      awayScore: typeof m.liveAwayScore === "number" && m.liveAwayScore >= 0 ? m.liveAwayScore : m.awayScore ?? 0,
+    } : m)
+  return sortStandingsByTiebreak(Array.from(rows.values()), tiebreakMatches)
 }
 
 export default function PosicionesPage({ params }: PosicionesPageProps) {
@@ -251,7 +176,7 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
 
       const { data: tRow, error: tError } = await supabase
         .from("tournaments")
-        .select("id, name, category_id")
+        .select("id, name, category_id, format")
         .eq("id", id)
         .maybeSingle()
 
@@ -269,13 +194,14 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
         id: rawTournament.id as string,
         name: rawTournament.name as string,
         categoryId: (rawTournament.category_id as string | null) ?? null,
+        format: (rawTournament.format as string | null) ?? "normal",
       }
       setTournament(tournament)
 
       const { data: matchRows, error: matchError } = await supabase
         .from("matches")
         .select(
-          "id, home_team_id, away_team_id, phase, status, home_score, away_score, live_home_score, live_away_score, status_reason",
+          "id, home_team_id, away_team_id, phase, zone_code, status, home_score, away_score, live_home_score, live_away_score, status_reason",
         )
         .eq("tournament_id", id)
 
@@ -292,6 +218,7 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
         homeTeamId: m.home_team_id as string,
         awayTeamId: m.away_team_id as string,
         phase: (m.phase as string) ?? "fase_regular",
+        zoneCode: (m.zone_code as string | null) ?? null,
         status: (m.status as MatchRow["status"]) ?? "programado",
         homeScore: m.home_score ?? undefined,
         awayScore: m.away_score ?? undefined,
@@ -346,7 +273,7 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
       const { data: matchRows, error: matchError } = await supabase
         .from("matches")
         .select(
-          "id, home_team_id, away_team_id, phase, status, home_score, away_score, live_home_score, live_away_score, status_reason",
+          "id, home_team_id, away_team_id, phase, zone_code, status, home_score, away_score, live_home_score, live_away_score, status_reason",
         )
         .eq("tournament_id", tournament.id)
 
@@ -357,6 +284,7 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
             homeTeamId: m.home_team_id as string,
             awayTeamId: m.away_team_id as string,
             phase: (m.phase as string) ?? "fase_regular",
+            zoneCode: (m.zone_code as string | null) ?? null,
             status: (m.status as MatchRow["status"]) ?? "programado",
             homeScore: m.home_score ?? undefined,
             awayScore: m.away_score ?? undefined,
@@ -371,15 +299,31 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
     return () => clearInterval(interval)
   }, [supabase, tournament])
 
-  const standingsOfficial = useMemo(() => {
-    if (!teams.length) return []
-    return computeStandings(teams, matches)
-  }, [teams, matches])
-
   const standingsProjected = useMemo(() => {
     if (!teams.length) return []
     return computeProjectedStandings(teams, matches)
   }, [teams, matches])
+
+  const standingsSections = useMemo(() => {
+    if (tournament?.format !== "juegos_olimpicos" ||
+        !matches.some((m) => m.phase === "fase_regular" && (m.zoneCode === "G" || m.zoneCode === "P"))) {
+      return [{ title: "Clasificación General", standings: standingsProjected }]
+    }
+    return (["G", "P"] as const).map((group) => {
+      const ids = new Set(matches
+        .filter((m) => m.phase === "fase_regular" && m.zoneCode === group)
+        .flatMap((m) => [m.homeTeamId, m.awayTeamId]))
+      const counted = olympicGroupMatches(matches, [...ids], group)
+      const standings = sortOlympicStandings(
+        computeProjectedStandings(teams.filter((team) => ids.has(team.id)), counted),
+        counted.map((m) => ({
+          homeTeamId: m.homeTeamId, awayTeamId: m.awayTeamId,
+          homeScore: m.homeScore, awayScore: m.awayScore, status: m.status,
+        })),
+      )
+      return { title: group === "G" ? "Zona de Ganadores" : "Zona de Perdedores", standings }
+    })
+  }, [tournament?.format, matches, teams, standingsProjected])
 
   const liveMatchesByTeam = useMemo(() => {
     const map = new Map<string, MatchRow[]>()
@@ -452,16 +396,21 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
             <h3 className="text-lg font-semibold">No se pudieron cargar las posiciones</h3>
             <p className="text-muted-foreground mt-1">{error ?? "Intenta nuevamente más tarde."}</p>
           </Card>
-        ) : standingsProjected.length === 0 ? (
+        ) : standingsSections.every((section) => section.standings.length === 0) ? (
           <Card className="p-12 text-center">
             <Trophy className="h-12 w-12 mx-auto text-muted-foreground/50 mb-4" />
             <h3 className="text-lg font-semibold">No hay posiciones disponibles</h3>
             <p className="text-muted-foreground mt-1">Las posiciones aparecerán cuando se registren partidos.</p>
           </Card>
         ) : (
-          <Card>
+          <div className="space-y-6">
+          {standingsSections.map((section) => (
+          <Card key={section.title}>
             <CardHeader>
-              <CardTitle>Clasificación General</CardTitle>
+              <CardTitle>{section.title}</CardTitle>
+              {tournament?.format === "juegos_olimpicos" && standingsSections.length === 2 && (
+                <CardDescription>Incluye solo resultados entre integrantes de esta zona.</CardDescription>
+              )}
             </CardHeader>
             <CardContent className="p-0">
               <div className="overflow-x-auto">
@@ -481,11 +430,9 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {standingsProjected.map((standing, index) => {
+                    {section.standings.map((standing, index) => {
                       const team = getTeamById(standing.teamId)
                       const diff = standing.pointsFor - standing.pointsAgainst
-                      const isPlayoffPosition = index < 4
-
                       const live = liveMatchesByTeam.get(standing.teamId)?.[0]
                       const isLive = !!live
                       const liveHome =
@@ -560,14 +507,18 @@ export default function PosicionesPage({ params }: PosicionesPageProps) {
               </div>
             </CardContent>
           </Card>
+          ))}
+          </div>
         )}
 
         {/* Legend */}
         <div className="mt-6 flex flex-wrap gap-4 text-sm text-muted-foreground">
-          <div className="flex items-center gap-2">
-            <div className="h-3 w-3 rounded bg-green-500/20 border border-green-500/30"></div>
-            <span>Zona de Playoffs</span>
-          </div>
+          {standingsSections.length === 1 && (
+            <div className="flex items-center gap-2">
+              <div className="h-3 w-3 rounded bg-green-500/20 border border-green-500/30"></div>
+              <span>Zona de Playoffs</span>
+            </div>
+          )}
           <div className="flex items-center gap-2">
             <span className="font-medium">PJ</span> Partidos Jugados
           </div>
